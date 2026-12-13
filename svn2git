@@ -45,6 +45,7 @@ commands:
 options:
   -p, --project NAME    只处理该清单里的某个项目（可重复）
   -f, --from NAME       从清单中该项目的下一个开始
+      --layout          全量迁移（trunk+branches+tags），默认读 projects-layout.list
       --refresh-plan    强制重新探测 revision 区间（默认复用已有计划）
       --force-reclone   删除本地仓库重新 clone（需 --yes）
       --yes             跳过危险操作确认
@@ -68,6 +69,7 @@ ASSUME_YES="${ASSUME_YES:-0}"
 FAIL_FAST="${FAIL_FAST:-0}"
 REFRESH_PLAN="${REFRESH_PLAN:-0}"
 FORCE_RECLONE="${FORCE_RECLONE:-0}"
+MIGRATE_LAYOUT="${MIGRATE_LAYOUT:-0}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -111,6 +113,7 @@ while [ $# -gt 0 ]; do
       JOBS="${1#*=}"
       shift
       ;;
+    --layout)        MIGRATE_LAYOUT=1; shift ;;
     --dry-run)       DRY_RUN=1; shift ;;
     -v|--verbose)    VERBOSE=1; shift ;;
     --yes)           ASSUME_YES=1; shift ;;
@@ -135,9 +138,20 @@ if [ -f "$ENV_FILE" ]; then
   load_env "$ENV_FILE" || exit 1
 fi
 
+# --layout 优先：若 .env 仍指向 trunk 清单默认值，改用 layout 清单
+if [ "$MIGRATE_LAYOUT" = "1" ]; then
+  case "${PROJECTS_FILE:-}" in
+    ""|./projects.list|projects.list)
+      PROJECTS_FILE="./projects-layout.list"
+      export PROJECTS_FILE
+      ;;
+  esac
+fi
+
 PROJECTS_FILTER="${PROJECTS_FILTER# }"
 PROJECTS_EXCLUDE="${PROJECTS_EXCLUDE:-}"
 export PROJECTS_FILTER PROJECTS_EXCLUDE FROM_PROJECT DRY_RUN VERBOSE ASSUME_YES FAIL_FAST REFRESH_PLAN FORCE_RECLONE
+export MIGRATE_LAYOUT
 export JOBS="${JOBS:-1}"
 export ENV_FILE
 

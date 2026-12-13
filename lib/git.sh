@@ -59,12 +59,23 @@ git_first_last_svn_rev() { # DIR
 }
 
 # git svn clone；STARTREV 非空时加 -r STARTREV:HEAD；AUTHORS/LOGWIN/config-dir 按需追加。
-git_clone() { # URL DIR STARTREV AUTHORS LOGWIN
+# 可选第 6–8 参数：TRUNK BRANCHES TAGS（非空则按 layout 克隆；branches/tags 为 - 则省略对应参数）。
+git_clone() { # URL DIR STARTREV AUTHORS LOGWIN [TRUNK BRANCHES TAGS]
   local url="$1" dir="$2" startrev="$3" authors="$4" logwin="$5"
+  local trunk="${6:-}" branches="${7:-}" tags="${8:-}"
   local args cfgdir
   args=(svn clone)
   if [ -n "$startrev" ]; then
     args=("${args[@]}" -r "${startrev}:HEAD")
+  fi
+  if [ -n "$trunk" ] && [ "$trunk" != "-" ]; then
+    args=("${args[@]}" --trunk="$trunk")
+    if [ -n "$branches" ] && [ "$branches" != "-" ]; then
+      args=("${args[@]}" --branches="$branches")
+    fi
+    if [ -n "$tags" ] && [ "$tags" != "-" ]; then
+      args=("${args[@]}" --tags="$tags")
+    fi
   fi
   if [ -n "$authors" ]; then
     args=("${args[@]}" --authors-file "$authors")
@@ -93,9 +104,89 @@ git_fetch() { # DIR LOGWIN
   git -C "$dir" "${args[@]}" </dev/null
 }
 
-# 把 refs/remotes/git-svn 快进合并进当前分支。
+# 把 refs/remotes/git-svn 快进合并进当前分支（trunk-only）。
 git_ff_merge() { # DIR
   git -C "$1" merge --ff-only refs/remotes/git-svn </dev/null
+}
+
+# layout：把 origin/trunk 快进合并进当前分支。
+git_ff_merge_layout() { # DIR
+  local dir="$1" ref=""
+  if git -C "$dir" show-ref --verify --quiet refs/remotes/origin/trunk; then
+    ref="refs/remotes/origin/trunk"
+  elif git -C "$dir" show-ref --verify --quiet refs/remotes/git-svn; then
+    ref="refs/remotes/git-svn"
+  else
+    return 1
+  fi
+  git -C "$dir" merge --ff-only "$ref" </dev/null
+}
+
+# layout：把 origin/tags/* 建成真正 Git tag；其余 origin/* 建成本地分支（已存在则跳过）。
+git_convert_svn_refs() { # DIR
+  local dir="$1" rem local_branch tag
+  # tags → git tag
+  while IFS= read -r rem; do
+    [ -n "$rem" ] || continue
+    tag="${rem#origin/tags/}"
+    [ -n "$tag" ] || continue
+    if git -C "$dir" show-ref --verify --quiet "refs/tags/$tag"; then
+      continue
+    fi
+    git -C "$dir" tag "$tag" "$rem" </dev/null || return 1
+  done <<EOF
+$(git -C "$dir" branch -r 2>/dev/null | sed 's/^[* ]*//' | grep '^origin/tags/' || true)
+EOF
+
+  # branches（非 tags、非 HEAD、非 trunk 已由 master 跟踪）→ 本地分支
+  while IFS= read -r rem; do
+    [ -n "$rem" ] || continue
+    case "$rem" in
+      origin/tags/*|origin/HEAD|origin/trunk) continue ;;
+    esac
+    local_branch="${rem#origin/}"
+    [ -n "$local_branch" ] || continue
+    if git -C "$dir" show-ref --verify --quiet "refs/heads/$local_branch"; then
+      continue
+    fi
+    git -C "$dir" branch "$local_branch" "$rem" </dev/null || return 1
+  done <<EOF
+$(git -C "$dir" branch -r 2>/dev/null | sed 's/^[* ]*//' | grep '^origin/' || true)
+EOF
+  return 0
+}
+
+# 拼装 layout clone 参数（供单测）；branches/tags 为 - 时省略对应项。
+git_layout_clone_args() { # TRUNK BRANCHES TAGS
+  local out trunk="$1" branches="$2" tags="$3"
+  out="--trunk=${trunk}"
+  if [ -n "$branches" ] && [ "$branches" != "-" ]; then
+    out="${out} --branches=${branches}"
+  fi
+  if [ -n "$tags" ] && [ "$tags" != "-" ]; then
+    out="${out} --tags=${tags}"
+  fi
+  printf '%s' "$out"
+}
+
+# 推送全部分支与 tags（layout）；FORCE=1 时分支带 --force。
+git_push_all() { # DIR FORCE
+  local dir="$1" force="$2"
+  if [ "${#GIT_PUSH_OPTS[@]}" -gt 0 ]; then
+    if [ "$force" = "1" ]; then
+      git -C "$dir" "${GIT_PUSH_OPTS[@]}" push --all --force origin </dev/null || return 1
+    else
+      git -C "$dir" "${GIT_PUSH_OPTS[@]}" push --all origin </dev/null || return 1
+    fi
+    git -C "$dir" "${GIT_PUSH_OPTS[@]}" push --tags origin </dev/null || return 1
+  else
+    if [ "$force" = "1" ]; then
+      git -C "$dir" push --all --force origin </dev/null || return 1
+    else
+      git -C "$dir" push --all origin </dev/null || return 1
+    fi
+    git -C "$dir" push --tags origin </dev/null || return 1
+  fi
 }
 
 # 强制把 origin 指到 URL（先 remove 再 add，避免旧地址残留）。

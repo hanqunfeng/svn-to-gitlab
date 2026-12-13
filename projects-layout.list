@@ -1,0 +1,8 @@
+# 全量迁移清单（配合 ./svn2git ... --layout）
+# 格式：项目名  布局根URL  [trunk=目录] [branches=目录] [tags=目录]
+# 省略的目录名默认：trunk / branches / tags
+# 某侧不存在时写短杠：branches=- 或 tags=-（不传对应 git-svn 参数）；trunk 不能为 -
+# 示例：
+# pcs   https://svn.example.com/android/pcs
+# foo   https://svn.example.com/tools/foo  trunk=source branches=release tags=version
+# bar   https://svn.example.com/tools/bar  trunk=source branches=- tags=-

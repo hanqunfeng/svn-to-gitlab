@@ -1,6 +1,7 @@
-# svn2git —— SVN trunk → GitLab 批量迁移
+# svn2git —— SVN → GitLab 批量迁移
 
-把清单里的 SVN 项目（**只迁 trunk**）逐个用 `git-svn` 拉成线性历史，再推送到同一个 GitLab 分组下。
+把清单里的 SVN 项目用 `git-svn` 拉成 Git 历史，再推送到同一个 GitLab 分组下。
+默认**只迁 trunk**；加 `--layout` 可按布局根同时迁移 trunk + branches + tags。
 每一步都能单独跑、重复跑；中断后重跑会续拉而不是从头再来。
 
 ## 前置条件（只需做一次，脚本不代劳）
@@ -23,12 +24,16 @@
 
 ```bash
 cp .env.example .env      # 填 WORK_DIR / SVN_USERNAME / GITLAB_* 等
-vi projects.list          # 每行：项目名<TAB或空格>trunk 地址
+vi projects.list          # trunk-only：项目名 + trunk 完整地址
 ./svn2git check           # 只探测，不拉取；先确认区间对不对
 ./svn2git all --project pcs        # 先拿一个项目试跑全流程
 ./svn2git status                   # 看每个项目到哪一步
-./svn2git all                      # 全部跑完
+./svn2git all                      # trunk-only 全部跑完
 ./svn2git report                   # 生成 CSV / Markdown 汇总
+
+# 同时迁移 branches + tags（另用 projects-layout.list）
+vi projects-layout.list
+./svn2git all --layout -v
 ```
 
 `all` 依次执行 `check → authors（配了 AUTHORS_FILE 时）→ fetch → verify → push → report`。
@@ -62,9 +67,9 @@ tail -f work/nohup-all.log   # 总进度
 |---|---|---|
 | `check` | 按 trunk 路径探测 revision 区间，写计划 | 已成功的计划默认复用，`--refresh-plan` 强制重探 |
 | `authors` | 从探测结果生成/追加 `authors.txt` | 只追加缺失作者，不覆盖人工内容 |
-| `fetch` | `git svn clone`，已存在则 `git svn fetch` + ff merge | 幂等；`--force-reclone --yes` 才会删目录重建 |
+| `fetch` | `git svn clone`，已存在则 `git svn fetch` + ff merge；`--layout` 时转换 branch/tag | 幂等；`--force-reclone --yes` 才会删目录重建 |
 | `verify` | 校验仓库健康度与区间一致性 | 只读 |
-| `push` | 建仓（有 token 时）+ 推送 + 413 回退 SSH | 已同步视为成功；`PUSH_FORCE=true` 才强推 |
+| `push` | 建仓（有 token 时）+ 推送；`--layout` 时 `push --all --tags` | 已同步视为成功；`PUSH_FORCE=true` 才强推 |
 | `report` | 汇总 state → CSV + Markdown | 每次新文件，不覆盖旧报告 |
 
 其它命令：`all`、`status`（只读，不联网）、`clean --project X --yes`（删本地仓库）。
@@ -74,6 +79,7 @@ tail -f work/nohup-all.log   # 总进度
 ```
 -p, --project NAME    只处理指定项目（可重复）
 -f, --from NAME       从清单中该项目的下一个开始
+    --layout          全量迁移 trunk+branches+tags（默认读 projects-layout.list）
     --refresh-plan    强制重新探测区间
     --force-reclone   删本地仓库重新 clone（需 --yes）
     --yes             跳过危险操作确认
@@ -82,6 +88,43 @@ tail -f work/nohup-all.log   # 总进度
     --dry-run         只打印将执行的动作
 -e, --env FILE        指定配置文件
 -v, --verbose         实时输出子进程日志
+```
+
+## 全量迁移（--layout）
+
+与 trunk-only **分开两份清单**，不要混在同一文件里：
+
+| | trunk-only（默认） | `--layout` |
+|---|---|---|
+| 清单 | `projects.list` | `projects-layout.list` |
+| URL | trunk **完整路径** | 布局**根** URL（trunk/branches/tags 的上一级） |
+| clone | `git svn clone <trunkUrl>` | `git svn clone <root> --trunk=… --branches=… --tags=…` |
+| 推送 | 只推主分支 | `git push --all` + `git push --tags` |
+
+`projects-layout.list` 格式：
+
+```text
+# 项目名  根URL  [trunk=..] [branches=..] [tags=..]
+# 省略的目录名默认 trunk / branches / tags
+# 没有 branches 或 tags 时写短杠 -（不传对应参数）；trunk 不能为 -
+pcs   https://svn.example.com/android/pcs
+foo   https://svn.example.com/tools/foo  trunk=source branches=release tags=version
+bar   https://svn.example.com/tools/bar  trunk=source branches=- tags=-
+```
+
+fetch 后会把 `origin/tags/*` 建成真正的 Git tag，并把其它 `origin/*`（除 trunk/HEAD）建成本地分支。  
+已用 trunk-only 迁过的目录不能就地升级，需 `clean` 或 `--force-reclone --yes`。
+
+**分步执行时，每一步命令都要带 `--layout`**（不只 `all`）。漏掉会退回默认的 `projects.list`（trunk-only），和 layout 清单/仓库对不上：
+
+```bash
+./svn2git check --layout
+./svn2git authors --layout    # 若启用了 AUTHORS_FILE
+./svn2git fetch --layout
+./svn2git verify --layout
+./svn2git push --layout
+./svn2git status              # 只读 state，不必加 --layout
+./svn2git report              # 只读汇总 state，不必加；加上也无妨
 ```
 
 ## 关键概念
@@ -131,9 +174,10 @@ AUTHOR_CHECK="true"                    # check 时校验区间内作者是否都
 
 ## 已知不迁移的内容
 
-- `branches` / `tags`（只迁 trunk）
+- 默认（无 `--layout`）不迁 `branches` / `tags`；需要时用 `--layout` + `projects-layout.list`
 - `svn:externals`（报告顶部会提醒人工检查）
 - 二进制 LFS、`.gitignore` 生成
+- 多值 `--branches` / `--tags`（每项目前只支持一个目录名）
 
 ## 测试
 

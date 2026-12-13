@@ -54,11 +54,18 @@ push_opts_init() { # TRANSPORT
 }
 
 # 配置 origin 并推送一次；结果写入 PUSH_OUT / PUSH_RC（始终 return 0，由调用方判 rc）。
-push_once() { # DIR BRANCH URL TRANSPORT FORCE
-  local dir="$1" branch="$2" url="$3" transport="$4" force="$5"
+# MODE=layout 时推送 --all + --tags；否则只推 BRANCH。
+push_once() { # DIR BRANCH URL TRANSPORT FORCE [MODE]
+  local dir="$1" branch="$2" url="$3" transport="$4" force="$5" mode="${6:-trunk}"
   push_opts_init "$transport"
   git_ensure_remote "$dir" "$url" || { PUSH_OUT="git remote 配置失败"; PUSH_RC=1; return 0; }
-  if [ "$force" = "1" ]; then
+  if [ "$mode" = "layout" ]; then
+    if [ "$force" = "1" ]; then
+      PUSH_OUT="$(git_push_all "$dir" 1 2>&1)"; PUSH_RC=$?
+    else
+      PUSH_OUT="$(git_push_all "$dir" 0 2>&1)"; PUSH_RC=$?
+    fi
+  elif [ "$force" = "1" ]; then
     PUSH_OUT="$(git_push_branch "$dir" "$branch" --force 2>&1)"; PUSH_RC=$?
   else
     PUSH_OUT="$(git_push_branch "$dir" "$branch" 2>&1)"; PUSH_RC=$?
@@ -69,7 +76,7 @@ push_once() { # DIR BRANCH URL TRANSPORT FORCE
 # 单项目推送入口。
 step_one() {
   local name="$PROJECT" dir="$PROJECTS_DIR/$PROJECT" branch transport url
-  local force t0 t1 remote_sha gl_sha vs
+  local force t0 t1 remote_sha gl_sha vs migrate_mode
   PUSH_OUT=""
   PUSH_RC=0
 
@@ -82,6 +89,10 @@ step_one() {
     log_error "$name: 本地没有 git 仓库，请先跑 fetch"
     return 1
   fi
+
+  migrate_mode="$(state_get "$name" migrate_mode)"
+  [ -n "$migrate_mode" ] || migrate_mode="trunk"
+  is_layout_mode && migrate_mode="layout"
 
   branch="$(cfg MAIN_BRANCH "master")"
   transport="$(cfg GITLAB_PUSH_PROTOCOL "ssh")"
@@ -117,8 +128,12 @@ step_one() {
   [ "$(cfg PUSH_FORCE "false")" = "true" ] && force="1" || force="0"
   t0="$(date +%s)"
 
-  log_info "$name: 推送 → ${url}（${transport}）"
-  push_once "$dir" "$branch" "$url" "$transport" "$force"
+  if [ "$migrate_mode" = "layout" ]; then
+    log_info "$name: 推送全部 branches+tags → ${url}（${transport}）"
+  else
+    log_info "$name: 推送 → ${url}（${transport}）"
+  fi
+  push_once "$dir" "$branch" "$url" "$transport" "$force" "$migrate_mode"
   printf '%s\n' "$PUSH_OUT" | redact
 
   # HTTPS 413 / RPC failed → 自动改走 SSH 再试一次
@@ -132,7 +147,7 @@ step_one() {
     else
       url="$(gitlab_url_ssh "$name")"
     fi
-    push_once "$dir" "$branch" "$url" "ssh" "$force"
+    push_once "$dir" "$branch" "$url" "ssh" "$force" "$migrate_mode"
     printf '%s\n' "$PUSH_OUT" | redact
     [ "$PUSH_RC" -eq 0 ] && transport="ssh-fallback"
   fi
@@ -147,6 +162,10 @@ step_one() {
   fi
 
   remote_sha="$(git_remote_sha "$dir" "$branch")"
+  # layout 的 --all 不一定更新 origin/<branch> 跟踪引用；退回本地 HEAD
+  if [ -z "$remote_sha" ]; then
+    remote_sha="$(git_head_sha "$dir")"
+  fi
   if [ -z "$remote_sha" ] || [ "$remote_sha" != "$(git_head_sha "$dir")" ]; then
     log_error "$name: 推送后远端 SHA 与本地不一致（远端 ${remote_sha:-空}）"
     return 1

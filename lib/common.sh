@@ -88,33 +88,78 @@ paths_init() {
 
 # ---------- 清单 ----------
 
+# 是否 layout 全量迁移（CLI --layout）。
+is_layout_mode() {
+  [ "${MIGRATE_LAYOUT:-0}" = "1" ]
+}
+
 # 解析 PROJECTS_FILE 为绝对路径。
+# --layout 时默认 projects-layout.list，否则 projects.list；PROJECTS_FILE 可覆盖。
 projects_file() {
-  local f
-  f="$(cfg PROJECTS_FILE "./projects.list")"
+  local f default="./projects.list"
+  if is_layout_mode; then
+    default="./projects-layout.list"
+  fi
+  f="$(cfg PROJECTS_FILE "$default")"
   case "$f" in
     /*) printf '%s' "$f" ;;
     *)  printf '%s/%s' "$SVN2GIT_ROOT" "${f#./}" ;;
   esac
 }
 
-# 输出 "name<TAB>url"；自动处理 CR、首尾空白、注释与空行。
+# 拼接 SVN URL 路径（去掉重复斜杠）。
+svn_join_url() { # ROOT SUB
+  local root="${1%/}" sub="${2#/}"
+  printf '%s/%s' "$root" "$sub"
+}
+
+# 输出 "name<TAB>url"；layout 模式额外输出 "name<TAB>url<TAB>trunk<TAB>branches<TAB>tags"。
+# 自动处理 CR、首尾空白、注释与空行。
 parse_projects() { # FILE
   local file="${1:-$(projects_file)}"
   [ -f "$file" ] || { log_error "清单文件不存在: $file"; return 1; }
-  awk '
-    { sub(/\r$/, "") }
-    { gsub(/^[ \t]+/, ""); gsub(/[ \t]+$/, "") }
-    $0 == "" { next }
-    /^#/ { next }
-    { print $1 "\t" $NF }
-  ' "$file"
+  if is_layout_mode; then
+    awk '
+      function trim(s) { gsub(/^[ \t]+/, "", s); gsub(/[ \t]+$/, "", s); return s }
+      {
+        sub(/\r$/, "")
+        $0 = trim($0)
+        if ($0 == "" || $0 ~ /^#/) next
+        name = $1
+        url = $2
+        trunk = "trunk"; branches = "branches"; tags = "tags"
+        for (i = 3; i <= NF; i++) {
+          if ($i ~ /^trunk=/) trunk = substr($i, 7)
+          else if ($i ~ /^branches=/) branches = substr($i, 10)
+          else if ($i ~ /^tags=/) tags = substr($i, 6)
+        }
+        print name "\t" url "\t" trunk "\t" branches "\t" tags
+      }
+    ' "$file"
+  else
+    awk '
+      { sub(/\r$/, "") }
+      { gsub(/^[ \t]+/, ""); gsub(/[ \t]+$/, "") }
+      $0 == "" { next }
+      /^#/ { next }
+      { print $1 "\t" $2 }
+    ' "$file"
+  fi
 }
 
 # 只校验，不输出正常数据；有问题逐条报错并 return 1。
-# 检查：列数、项目名字符集、协议白名单、重名。
 validate_projects() { # FILE
   local file="${1:-$(projects_file)}"
+  if is_layout_mode; then
+    validate_layout_projects "$file"
+  else
+    validate_trunk_projects "$file"
+  fi
+}
+
+# trunk-only：严格两列。
+validate_trunk_projects() { # FILE
+  local file="$1"
   local nf name url rc=0 parsed names dups
   [ -f "$file" ] || { log_error "清单文件不存在: $file"; return 1; }
 
@@ -126,7 +171,7 @@ validate_projects() { # FILE
     { gsub(/^[ \t]+/, ""); gsub(/[ \t]+$/, "") }
     $0 == "" { next }
     /^#/ { next }
-    { print NF "\t" $1 "\t" $NF }
+    { print NF "\t" $1 "\t" $2 }
   ' "$file" > "$parsed"
 
   while IFS='	' read -r nf name url; do
@@ -171,12 +216,110 @@ validate_projects() { # FILE
   return "$rc"
 }
 
-# 按项目名查 trunk URL；找不到则 return 非 0。
+# layout：项目名 + 根 URL + 可选 trunk=/branches=/tags=
+validate_layout_projects() { # FILE
+  local file="$1"
+  local line name url rest tok key val rc=0 names dups i
+  [ -f "$file" ] || { log_error "清单文件不存在: $file"; return 1; }
+
+  names="$(mktemp "${TMPDIR:-/tmp}/svn2git-names.XXXXXX")"
+
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    line="$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    [ -n "$line" ] || continue
+    case "$line" in
+      \#*) continue ;;
+    esac
+
+    name="$(printf '%s' "$line" | awk '{print $1}')"
+    url="$(printf '%s' "$line" | awk '{print $2}')"
+    if [ -z "$name" ] || [ -z "$url" ]; then
+      log_error "列数不足: [$name]（应为「项目名 根URL [trunk=..] [branches=..] [tags=..]」）"
+      rc=1
+      continue
+    fi
+    case "$name" in
+      ""|*[!A-Za-z0-9._-]*)
+        log_error "非法项目名: [$name]（只允许 A-Za-z0-9._-）"
+        rc=1
+        continue
+        ;;
+    esac
+    case "$url" in
+      http://*|https://*|svn://*|file://*) ;;
+      *)
+        log_error "不支持的协议: [$url]（只支持 http/https/svn/file）"
+        rc=1
+        continue
+        ;;
+    esac
+
+    rest="$(printf '%s' "$line" | awk '{for (i=3;i<=NF;i++) printf "%s%s", (i>3?" ":""), $i}')"
+    for tok in $rest; do
+      case "$tok" in
+        trunk=*|branches=*|tags=*)
+          key="${tok%%=*}"
+          val="${tok#*=}"
+          if [ -z "$val" ] || printf '%s' "$val" | grep -q '[[:space:]]'; then
+            log_error "$name: 非法布局值 [$tok]（值不能为空或含空白）"
+            rc=1
+            continue
+          fi
+          # branches=- / tags=- 表示该侧不存在、不传对应 --branches/--tags
+          # trunk 必须存在，不能写 trunk=-
+          if [ "$val" = "-" ]; then
+            if [ "$key" = "trunk" ]; then
+              log_error "$name: trunk 不能为 -（layout 至少要有开发目录）"
+              rc=1
+            fi
+            continue
+          fi
+          ;;
+        *=*)
+          log_error "$name: 未知布局字段 [${tok%%=*}]（只允许 trunk/branches/tags）"
+          rc=1
+          ;;
+        *)
+          log_error "$name: 非法字段 [$tok]（应为 key=value）"
+          rc=1
+          ;;
+      esac
+    done
+    printf '%s\n' "$name" >> "$names"
+  done < "$file"
+
+  if [ -s "$names" ]; then
+    dups="$(sort "$names" | uniq -d | tr '\n' ' ')"
+    if [ -n "$dups" ]; then
+      log_error "重复项目名: $dups"
+      rc=1
+    fi
+  fi
+
+  rm -f "$names"
+  return "$rc"
+}
+
+# 按项目名查 SVN URL（trunk 路径或 layout 根）；找不到则 return 非 0。
 lookup_url() { # NAME
   local name="$1" file
   file="$(projects_file)"
   [ -f "$file" ] || { log_error "清单文件不存在: $file"; return 1; }
   parse_projects "$file" | awk -F'\t' -v n="$name" '$1 == n { print $2; exit }' | grep .
+}
+
+# 查 layout 目录名；输出 "trunk<TAB>branches<TAB>tags"。非 layout 模式返回默认三目录。
+lookup_layout() { # NAME
+  local name="$1" file line
+  if ! is_layout_mode; then
+    printf 'trunk\tbranches\ttags'
+    return 0
+  fi
+  file="$(projects_file)"
+  line="$(parse_projects "$file" | awk -F'\t' -v n="$name" '$1 == n { print; exit }')"
+  [ -n "$line" ] || return 1
+  printf '%s' "$line" | awk -F'\t' '{ print $3 "\t" $4 "\t" $5 }'
 }
 
 # 校验清单并把错误直接抛出（所有步骤入口统一调用）。

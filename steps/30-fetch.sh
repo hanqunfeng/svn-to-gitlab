@@ -3,11 +3,12 @@
 # fetch —— 目录缺失则 git svn clone；已存在则 git svn fetch + ff-only merge。
 #
 # 职责：
-#   按 check 产出的 start_rev/end_rev/rev_mode 把 SVN trunk 拉成本地 git-svn 仓库，
-#   并回写实际导入区间、提交数、HEAD SHA。可中断后续拉。
+#   按 check 产出的 start_rev/end_rev/rev_mode 拉成本地 git-svn 仓库；
+#   layout 模式带 --trunk/--branches/--tags，并转换 remote → 本地 branch/tag。
+#   回写实际导入区间、提交数、HEAD SHA。可中断后续拉。
 #
 # 输入产物 / 依赖：
-#   - $STATE_DIR/<项目>.meta ……………需要 start_rev、end_rev；读取 rev_mode
+#   - $STATE_DIR/<项目>.meta ……………需要 start_rev、end_rev；读取 rev_mode / migrate_mode / layout_*
 #   - AUTHORS_FILE（可选）……………传给 git svn --authors-file
 #   - $PROJECTS_DIR/<项目>/ ……………已有仓库时走续拉；URL 必须与清单一致
 #   - SVN 凭证缓存 / SVN_CONFIG_DIR …git-svn 认证（check 阶段通常已预热）
@@ -63,6 +64,7 @@ maybe_rename_branch() { # DIR
 step_one() {
   local name="$PROJECT" url="$SVN_URL" dir
   local start end rev_mode authors logwin start_opt have t0 t1
+  local migrate_mode layout_trunk layout_branches layout_tags
 
   dir="$(project_dir_or_die "$name")" || return 1
 
@@ -73,6 +75,29 @@ step_one() {
     return 1
   fi
   rev_mode="$(state_get "$name" rev_mode)"
+  migrate_mode="$(state_get "$name" migrate_mode)"
+  [ -n "$migrate_mode" ] || migrate_mode="trunk"
+  # CLI --layout 与 state 不一致时以当前 CLI 为准并提示
+  if is_layout_mode; then
+    migrate_mode="layout"
+  fi
+  layout_trunk="$(state_get "$name" layout_trunk)"
+  layout_branches="$(state_get "$name" layout_branches)"
+  layout_tags="$(state_get "$name" layout_tags)"
+  [ -n "$layout_trunk" ] || layout_trunk="trunk"
+  [ -n "$layout_branches" ] || layout_branches="branches"
+  [ -n "$layout_tags" ] || layout_tags="tags"
+  if [ "$migrate_mode" = "layout" ]; then
+    # 清单可能比 state 更新；以清单为准
+    local ll
+    ll="$(lookup_layout "$name" 2>/dev/null || true)"
+    if [ -n "$ll" ]; then
+      layout_trunk="$(printf '%s' "$ll" | cut -f1)"
+      layout_branches="$(printf '%s' "$ll" | cut -f2)"
+      layout_tags="$(printf '%s' "$ll" | cut -f3)"
+    fi
+  fi
+
   authors="$(resolve_authors_file)"
   logwin="$(cfg SVN_LOG_WINDOW_SIZE "1000")"
   t0="$(date +%s)"
@@ -88,16 +113,25 @@ step_one() {
   fi
 
   if [ ! -e "$dir" ]; then
-    # 全量模式不加 -r；limit 模式从 start_rev:HEAD
+    # 全量 revision 模式不加 -r；limit 模式从 start_rev:HEAD
     if [ "$rev_mode" = "all" ]; then
       start_opt=""
     else
       start_opt="$start"
     fi
-    log_info "$name: clone ${url}（起始 ${start_opt:-HEAD}，模式 ${rev_mode:-all}）"
-    if ! git_clone "$url" "$dir" "$start_opt" "$authors" "$logwin"; then
-      log_error "$name: git svn clone 失败"
-      return 1
+    if [ "$migrate_mode" = "layout" ]; then
+      log_info "$name: layout clone ${url}（$(git_layout_clone_args "$layout_trunk" "$layout_branches" "$layout_tags")，起始 ${start_opt:-HEAD}）"
+      if ! git_clone "$url" "$dir" "$start_opt" "$authors" "$logwin" \
+           "$layout_trunk" "$layout_branches" "$layout_tags"; then
+        log_error "$name: git svn clone 失败"
+        return 1
+      fi
+    else
+      log_info "$name: clone ${url}（起始 ${start_opt:-HEAD}，模式 ${rev_mode:-all}）"
+      if ! git_clone "$url" "$dir" "$start_opt" "$authors" "$logwin"; then
+        log_error "$name: git svn clone 失败"
+        return 1
+      fi
     fi
   else
     if ! git_is_repo "$dir"; then
@@ -113,15 +147,37 @@ step_one() {
       log_error "$name: 同名不同源 —— 本地 [$have]，清单 [$url]；确认后用 --force-reclone"
       return 1
     fi
+    # trunk-only 仓不能就地升级为 layout
+    if [ "$migrate_mode" = "layout" ] \
+       && ! git -C "$dir" show-ref --verify --quiet refs/remotes/origin/trunk 2>/dev/null \
+       && git -C "$dir" show-ref --verify --quiet refs/remotes/git-svn 2>/dev/null; then
+      log_error "$name: 本地是 trunk-only 仓库，无法就地改为 layout；请 --force-reclone --yes"
+      return 1
+    fi
     log_info "$name: 续拉 $url"
     if ! git_fetch "$dir" "$logwin"; then
       log_error "$name: git svn fetch 失败"
       return 1
     fi
-    if ! git_ff_merge "$dir"; then
-      log_error "$name: git merge --ff-only refs/remotes/git-svn 失败（工作区不干净或分支已分叉）"
+    if [ "$migrate_mode" = "layout" ]; then
+      if ! git_ff_merge_layout "$dir"; then
+        log_error "$name: git merge --ff-only origin/trunk 失败（工作区不干净或分支已分叉）"
+        return 1
+      fi
+    else
+      if ! git_ff_merge "$dir"; then
+        log_error "$name: git merge --ff-only refs/remotes/git-svn 失败（工作区不干净或分支已分叉）"
+        return 1
+      fi
+    fi
+  fi
+
+  if [ "$migrate_mode" = "layout" ]; then
+    if ! git_convert_svn_refs "$dir"; then
+      log_error "$name: 转换 SVN branches/tags 失败"
       return 1
     fi
+    log_info "$name: 已转换 remote branches/tags → 本地分支与 tag"
   fi
 
   maybe_rename_branch "$dir" || { log_error "$name: 主分支改名失败"; return 1; }
@@ -136,6 +192,10 @@ step_one() {
   fi
 
   t1="$(date +%s)"
+  state_set "$name" migrate_mode "$migrate_mode"
+  state_set "$name" layout_trunk "$layout_trunk"
+  state_set "$name" layout_branches "$layout_branches"
+  state_set "$name" layout_tags "$layout_tags"
   state_set "$name" fetched_start_rev "$GIT_FIRST_REV"
   state_set "$name" fetched_end_rev "$GIT_LAST_REV"
   state_set "$name" commits "$(git_count "$dir")"

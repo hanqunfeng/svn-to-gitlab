@@ -7,16 +7,17 @@
 #   整批结束后汇总生成 plan.tsv。不拉取代码、不改 Git 仓库。
 #
 # 输入产物 / 依赖：
-#   - projects.list（或 PROJECTS_FILE）……项目名与 trunk URL
+#   - projects.list 或 --layout 时的 projects-layout.list
 #   - .env ………………………………………SVN_* / AUTHORS_FILE / GITLAB_* 等
-#   - $STATE_DIR/<项目>.meta ……………已有计划（plan_status=ok 且 URL 未变时默认复用）
+#   - $STATE_DIR/<项目>.meta ……………已有计划（plan_status=ok 且 URL/布局未变时默认复用）
 #   - AUTHORS_FILE（可选）……………AUTHOR_CHECK=true 时校验作者是否齐全
 #   - GitLab API（可选）………………有 token 且 GITLAB_CREATE_PROJECT=true 时校验分组存在
 #
 # 输出产物：
 #   - $STATE_DIR/<项目>.meta ……………写入/更新：
 #       svn_url, start_rev, end_rev, rev_mode, svn_changes, authors,
-#       repo_head_rev, plan_status, plan_error, plan_at
+#       repo_head_rev, plan_status, plan_error, plan_at,
+#       migrate_mode, layout_trunk, layout_branches, layout_tags
 #       （失败时 plan_status=fail，plan_error 有摘要）
 #   - $WORK_DIR/plan.tsv ………………整批汇总表（name/start/end/changes/status）
 #   - $PLAN_DIR/<项目>.revs ……………仅当 PLAN_SAVE_REV_LIST=true 时写出完整 revision 列表
@@ -100,6 +101,22 @@ mark_plan_fail() { # NAME MESSAGE
 step_one() {
   local name="$PROJECT" url="$SVN_URL"
   local cached_status cached_url mode limit start_rev head last probe_limit
+  local migrate_mode="trunk" layout_trunk="trunk" layout_branches="branches" layout_tags="tags"
+  local probe_url layout_line want_mode
+
+  if is_layout_mode; then
+    migrate_mode="layout"
+    layout_line="$(lookup_layout "$name")" || {
+      mark_plan_fail "$name" "清单中找不到 layout 配置"
+      return 1
+    }
+    layout_trunk="$(printf '%s' "$layout_line" | cut -f1)"
+    layout_branches="$(printf '%s' "$layout_line" | cut -f2)"
+    layout_tags="$(printf '%s' "$layout_line" | cut -f3)"
+    probe_url="$(svn_join_url "$url" "$layout_trunk")"
+  else
+    probe_url="$url"
+  fi
 
   cached_status="$(state_get "$name" plan_status)"
   cached_url="$(state_get "$name" svn_url)"
@@ -126,31 +143,54 @@ step_one() {
     fi
   fi
 
-  # 3) 计划缓存：状态 ok 且 URL 未变且未要求刷新
-  if [ "$cached_status" = "ok" ] && [ "$cached_url" = "$url" ] && [ "${REFRESH_PLAN:-0}" != "1" ]; then
-    if ! check_authors "$(state_get "$name" authors)"; then
-      mark_plan_fail "$name" "$AUTHOR_MISSING_ERROR"
-      return 1
+  # 3) 计划缓存：状态 ok 且 URL/模式/布局未变且未要求刷新
+  #    旧 trunk 计划可能没有 migrate_mode 字段，视为 trunk
+  want_mode="$(state_get "$name" migrate_mode)"
+  [ -n "$want_mode" ] || want_mode="trunk"
+  if [ "$cached_status" = "ok" ] && [ "$cached_url" = "$url" ] \
+     && [ "$want_mode" = "$migrate_mode" ] \
+     && [ "${REFRESH_PLAN:-0}" != "1" ]; then
+    if [ "$migrate_mode" = "layout" ]; then
+      if [ "$(state_get "$name" layout_trunk)" != "$layout_trunk" ] \
+         || [ "$(state_get "$name" layout_branches)" != "$layout_branches" ] \
+         || [ "$(state_get "$name" layout_tags)" != "$layout_tags" ]; then
+        : # 布局变了，继续重探
+      else
+        if ! check_authors "$(state_get "$name" authors)"; then
+          mark_plan_fail "$name" "$AUTHOR_MISSING_ERROR"
+          return 1
+        fi
+        log_info "$name: 复用已存计划 r$(state_get "$name" start_rev)..r$(state_get "$name" end_rev)"
+        return 0
+      fi
+    else
+      if ! check_authors "$(state_get "$name" authors)"; then
+        mark_plan_fail "$name" "$AUTHOR_MISSING_ERROR"
+        return 1
+      fi
+      log_info "$name: 复用已存计划 r$(state_get "$name" start_rev)..r$(state_get "$name" end_rev)"
+      return 0
     fi
-    log_info "$name: 复用已存计划 r$(state_get "$name" start_rev)..r$(state_get "$name" end_rev)"
-    return 0
   fi
 
-  # 4) 布局根防护：拒绝「含 trunk/branches/tags 的仓库根」误当 trunk
-  if svn_looks_like_layout_root "$url" && [ "$(cfg CHECK_ALLOW_NON_TRUNK "false")" != "true" ]; then
-    mark_plan_fail "$name" "拒绝布局根 URL（顶层含 trunk/branches/tags）: ${url}；确需迁移请设 CHECK_ALLOW_NON_TRUNK=true"
+  # 4) trunk-only：拒绝「含 trunk/branches/tags 的仓库根」误当 trunk
+  #    layout 模式清单本来就是根 URL，跳过此检查
+  if [ "$migrate_mode" != "layout" ] \
+     && svn_looks_like_layout_root "$url" \
+     && [ "$(cfg CHECK_ALLOW_NON_TRUNK "false")" != "true" ]; then
+    mark_plan_fail "$name" "拒绝布局根 URL（顶层含 trunk/branches/tags）: ${url}；确需迁移请设 CHECK_ALLOW_NON_TRUNK=true，或改用 --layout"
     return 1
   fi
 
-  # 5) 仓库快照与路径上界
+  # 5) 仓库快照与 trunk 路径上界（layout 探测 root/trunk 子路径）
   head="$(svn_repo_head "$url")"
   if [ -z "$head" ]; then
     mark_plan_fail "$name" "svn info 失败（仓库不可达或认证失败）: $url"
     return 1
   fi
-  last="$(svn_last_changed "$url")"
+  last="$(svn_last_changed "$probe_url")"
   if [ -z "$last" ]; then
-    mark_plan_fail "$name" "svn info last-changed-revision 失败: $url"
+    mark_plan_fail "$name" "svn info last-changed-revision 失败: $probe_url"
     return 1
   fi
 
@@ -167,8 +207,8 @@ step_one() {
     probe_limit="$limit"
   fi
 
-  if ! svn_probe "$url" "$probe_limit"; then
-    mark_plan_fail "$name" "探测 revision 失败: $url"
+  if ! svn_probe "$probe_url" "$probe_limit"; then
+    mark_plan_fail "$name" "探测 revision 失败: $probe_url"
     return 1
   fi
 
@@ -199,6 +239,10 @@ step_one() {
 
   # 9) 写计划到 state
   state_set "$name" svn_url "$url"
+  state_set "$name" migrate_mode "$migrate_mode"
+  state_set "$name" layout_trunk "$layout_trunk"
+  state_set "$name" layout_branches "$layout_branches"
+  state_set "$name" layout_tags "$layout_tags"
   state_set "$name" repo_head_rev "$head"
   state_set "$name" end_rev "$last"
   state_set "$name" start_rev "$start_rev"
@@ -210,7 +254,11 @@ step_one() {
   state_set "$name" plan_at "$(now_iso)"
 
   check_disk_space
-  log_info "$name: 计划 r$start_rev..r${last}（$PROBE_COUNT 次变更，模式 ${mode}）"
+  if [ "$migrate_mode" = "layout" ]; then
+    log_info "$name: 计划 r$start_rev..r${last}（$PROBE_COUNT 次变更，模式 ${mode}，layout ${layout_trunk}/${layout_branches}/${layout_tags}）"
+  else
+    log_info "$name: 计划 r$start_rev..r${last}（$PROBE_COUNT 次变更，模式 ${mode}）"
+  fi
   return 0
 }
 

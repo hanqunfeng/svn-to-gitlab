@@ -48,6 +48,11 @@ step_one() {
   local name="$PROJECT" url="$SVN_URL" dir="$PROJECTS_DIR/$PROJECT"
   local branch head_sha svn_sha last_msg last_url last_rev
   local start end fstart fend warn="" rmode changes commits
+  local migrate_mode trunk_url svn_remote_ref
+
+  migrate_mode="$(state_get "$name" migrate_mode)"
+  [ -n "$migrate_mode" ] || migrate_mode="trunk"
+  is_layout_mode && migrate_mode="layout"
 
   if ! git_is_repo "$dir"; then
     vlog_fail "$name: 本地没有 git 仓库，请先跑 fetch" || return 1
@@ -68,23 +73,44 @@ step_one() {
     vlog_fail "$name: 主分支 $branch 不存在" || return 1
   fi
   head_sha="$(git_head_sha "$dir")"
-  svn_sha="$(git -C "$dir" rev-parse refs/remotes/git-svn 2>/dev/null)"
-  if [ -z "$svn_sha" ]; then
-    vlog_fail "$name: 缺少 refs/remotes/git-svn，仓库不完整" || return 1
+  if [ "$migrate_mode" = "layout" ]; then
+    svn_remote_ref="refs/remotes/origin/trunk"
+    if ! git -C "$dir" show-ref --verify --quiet "$svn_remote_ref"; then
+      vlog_fail "$name: 缺少 refs/remotes/origin/trunk，layout 仓库不完整" || return 1
+    fi
+  else
+    svn_remote_ref="refs/remotes/git-svn"
+    if ! git -C "$dir" show-ref --verify --quiet "$svn_remote_ref"; then
+      vlog_fail "$name: 缺少 refs/remotes/git-svn，仓库不完整" || return 1
+    fi
   fi
+  svn_sha="$(git -C "$dir" rev-parse "$svn_remote_ref" 2>/dev/null)"
   if [ "$head_sha" != "$svn_sha" ] && ! git -C "$dir" merge-base --is-ancestor "$svn_sha" "$head_sha" 2>/dev/null; then
-    vlog_fail "$name: 主分支与 git-svn 远端已分叉（HEAD ${head_sha:0:8} / git-svn ${svn_sha:0:8}）" || return 1
+    vlog_fail "$name: 主分支与 svn 远端已分叉（HEAD ${head_sha:0:8} / remote ${svn_sha:0:8}）" || return 1
   fi
 
-  # 末提交必须带 git-svn-id，且 URL 与清单一致
+  # 末提交必须带 git-svn-id；URL 与清单一致（layout 允许 trunk 子路径）
   last_msg="$(git -C "$dir" log --format=%B -n 1 2>/dev/null)"
   last_url="$(printf '%s' "$last_msg" | sed -n 's/.*git-svn-id: \(.*\)@[0-9][0-9]* .*/\1/p' | head -n 1)"
   last_rev="$(git_svn_id_rev "$last_msg")"
   if [ -z "$last_rev" ]; then
     vlog_fail "$name: 末提交缺少 git-svn-id（可能被本地提交覆盖）" || return 1
   fi
-  if [ -n "$last_url" ] && [ "$last_url" != "$url" ]; then
-    vlog_fail "$name: 末提交的 git-svn-id URL [$last_url] 与清单 [$url] 不一致" || return 1
+  if [ -n "$last_url" ]; then
+    if [ "$migrate_mode" = "layout" ]; then
+      local lt
+      lt="$(state_get "$name" layout_trunk)"
+      [ -n "$lt" ] || lt="trunk"
+      trunk_url="$(svn_join_url "$url" "$lt")"
+      case "$last_url" in
+        "$url"|"$url"/*|"$trunk_url"|"$trunk_url"/*) ;;
+        *)
+          vlog_fail "$name: 末提交的 git-svn-id URL [$last_url] 与清单根 [$url] 不一致" || return 1
+          ;;
+      esac
+    elif [ "$last_url" != "$url" ]; then
+      vlog_fail "$name: 末提交的 git-svn-id URL [$last_url] 与清单 [$url] 不一致" || return 1
+    fi
   fi
 
   # 区间对比：以 fetch 实际导入的区间为准；缺失则从仓库补写
