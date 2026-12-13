@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# SVN → GitLab 批量迁移入口。
+set -u
+
+SVN2GIT_ROOT="$(cd "$(dirname "$0")" && pwd)"
+export SVN2GIT_ROOT
+
+# shellcheck disable=SC1091
+. "$SVN2GIT_ROOT/lib/common.sh"
+
+usage() {
+  cat <<'EOF'
+用法: svn2git <command> [options]
+
+commands:
+  check      校验清单/SVN 可达性，计算每个项目的 revision 区间（产出计划）
+  authors    从探测结果生成/追加 authors.txt（可选步骤）
+  fetch      git svn clone，或对已有仓库续拉
+  verify     校验本地仓库健康度与 revision 区间
+  push       创建 GitLab 项目（可选）并推送 master
+  report     汇总 state 生成 CSV / Markdown 报告
+  all        依次执行 check → authors(可选) → fetch → verify → push → report
+  status     只读查看各项目进度
+  clean      删除单个项目的本地仓库（需 --project 与 --yes）
+
+options:
+  -p, --project NAME    只处理该清单里的某个项目（可重复）
+  -f, --from NAME       从清单中该项目的下一个开始
+      --refresh-plan    强制重新探测 revision 区间（默认复用已有计划）
+      --force-reclone   删除本地仓库重新 clone（需 --yes）
+      --yes             跳过危险操作确认
+      --fail-fast       一个项目失败即中止
+  -j, --jobs N          覆盖 JOBS
+      --dry-run         只打印将要执行的命令
+  -e, --env FILE        指定配置文件（默认脚本目录下 .env）
+  -v, --verbose         实时输出子命令日志
+  -h, --help            显示本帮助
+EOF
+}
+
+CMD=""
+ENV_FILE="$SVN2GIT_ROOT/.env"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -e|--env)
+      [ $# -ge 2 ] || { log_error "--env 需要一个文件参数"; exit 2; }
+      ENV_FILE="$2"
+      shift 2
+      ;;
+    --env=*)
+      ENV_FILE="${1#*=}"
+      shift
+      ;;
+    -*)
+      log_error "未知选项: $1"
+      usage >&2
+      exit 2
+      ;;
+    *)
+      CMD="$1"
+      shift
+      break
+      ;;
+  esac
+done
+
+[ -n "$CMD" ] || { usage >&2; exit 2; }
+
+if [ -f "$ENV_FILE" ]; then
+  load_env "$ENV_FILE" || exit 1
+fi
+paths_init
+
+case "$CMD" in
+  check|authors|fetch|verify|push|report|all|status|clean)
+    log_error "命令尚未接入: $CMD"
+    exit 2
+    ;;
+  *)
+    log_error "未知命令: $CMD"
+    usage >&2
+    exit 2
+    ;;
+esac
