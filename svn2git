@@ -39,7 +39,16 @@ EOF
 }
 
 CMD=""
+EXTRA=""
 ENV_FILE="$SVN2GIT_ROOT/.env"
+PROJECTS_FILTER="${PROJECTS_FILTER:-}"
+FROM_PROJECT="${FROM_PROJECT:-}"
+DRY_RUN="${DRY_RUN:-0}"
+VERBOSE="${VERBOSE:-0}"
+ASSUME_YES="${ASSUME_YES:-0}"
+FAIL_FAST="${FAIL_FAST:-0}"
+REFRESH_PLAN="${REFRESH_PLAN:-0}"
+FORCE_RECLONE="${FORCE_RECLONE:-0}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -56,15 +65,47 @@ while [ $# -gt 0 ]; do
       ENV_FILE="${1#*=}"
       shift
       ;;
-    -*)
-      log_error "未知选项: $1"
-      usage >&2
-      exit 2
+    -p|--project)
+      [ $# -ge 2 ] || { log_error "--project 需要一个项目名"; exit 2; }
+      PROJECTS_FILTER="$PROJECTS_FILTER $2"
+      shift 2
       ;;
-    *)
-      CMD="$1"
+    --project=*)
+      PROJECTS_FILTER="$PROJECTS_FILTER ${1#*=}"
       shift
-      break
+      ;;
+    -f|--from)
+      [ $# -ge 2 ] || { log_error "--from 需要一个项目名"; exit 2; }
+      FROM_PROJECT="$2"
+      shift 2
+      ;;
+    --from=*)
+      FROM_PROJECT="${1#*=}"
+      shift
+      ;;
+    -j|--jobs)
+      [ $# -ge 2 ] || { log_error "--jobs 需要一个数字"; exit 2; }
+      JOBS="$2"
+      shift 2
+      ;;
+    --jobs=*)
+      JOBS="${1#*=}"
+      shift
+      ;;
+    --dry-run)       DRY_RUN=1; shift ;;
+    -v|--verbose)    VERBOSE=1; shift ;;
+    --yes)           ASSUME_YES=1; shift ;;
+    --fail-fast)     FAIL_FAST=1; shift ;;
+    --refresh-plan)  REFRESH_PLAN=1; shift ;;
+    --force-reclone) FORCE_RECLONE=1; shift ;;
+    -*) log_error "未知选项: $1"; usage >&2; exit 2 ;;
+    *)
+      if [ -z "$CMD" ]; then
+        CMD="$1"
+      else
+        EXTRA="$EXTRA $1"
+      fi
+      shift
       ;;
   esac
 done
@@ -74,10 +115,32 @@ done
 if [ -f "$ENV_FILE" ]; then
   load_env "$ENV_FILE" || exit 1
 fi
+
+PROJECTS_FILTER="${PROJECTS_FILTER# }"
+export PROJECTS_FILTER FROM_PROJECT DRY_RUN VERBOSE ASSUME_YES FAIL_FAST REFRESH_PLAN FORCE_RECLONE
+export JOBS="${JOBS:-1}"
+
 paths_init
 
+if [ "$CMD" = "__worker" ]; then
+  set -- $EXTRA
+  WSTEP="${1:-}"
+  WNAME="${2:-}"
+  if [ -z "$WSTEP" ] || [ -z "$WNAME" ]; then
+    log_error "__worker 需要 <step> <name>"
+    exit 2
+  fi
+  load_step "$WSTEP" || { log_error "步骤未实现: $WSTEP"; exit 2; }
+  run_one "$WSTEP" "$WNAME"
+  exit $?
+fi
+
 case "$CMD" in
-  check|authors|fetch|verify|push|report|all|status|clean)
+  check|authors|fetch|verify|push|report)
+    load_step "$CMD" || { log_error "步骤未实现: $CMD"; exit 2; }
+    step_main
+    ;;
+  all|status|clean)
     log_error "命令尚未接入: $CMD"
     exit 2
     ;;

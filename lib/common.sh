@@ -47,6 +47,7 @@ paths_init() {
   REPORT_DIR="$WORK_DIR/reports"
   PLAN_DIR="$WORK_DIR/plan"
   LOCK_DIR="$WORK_DIR/.locks"
+  export WORK_DIR PROJECTS_DIR STATE_DIR LOG_DIR REPORT_DIR PLAN_DIR LOCK_DIR
   if [ "${DRY_RUN:-0}" != "1" ]; then
     mkdir -p "$PROJECTS_DIR" "$STATE_DIR" "$LOG_DIR" "$REPORT_DIR" "$PLAN_DIR" "$LOCK_DIR" 2>/dev/null || true
   fi
@@ -140,4 +141,218 @@ lookup_url() { # NAME
   file="$(projects_file)"
   [ -f "$file" ] || { log_error "清单文件不存在: $file"; return 1; }
   parse_projects "$file" | awk -F'\t' -v n="$name" '$1 == n { print $2; found = 1 } END { exit(found ? 0 : 1) }'
+}
+
+# ---------- 时间与日志文件 ----------
+
+now_iso() {
+  date +%Y-%m-%dT%H:%M:%S%z
+}
+
+project_log() { # NAME STEP
+  printf '%s/%s-%s.log' "$LOG_DIR" "$1" "$2"
+}
+
+# ---------- state ----------
+
+state_file() { # NAME
+  printf '%s/%s.meta' "$STATE_DIR" "$1"
+}
+
+state_get() { # NAME KEY
+  local file
+  file="$(state_file "$1")"
+  [ -f "$file" ] || return 0
+  awk -v k="$2" 'index($0, k "=") == 1 { v = substr($0, length(k) + 2) } END { printf "%s", v }' "$file"
+}
+
+state_set() { # NAME KEY VALUE
+  local name="$1" key="$2" val="${3:-}" file tmp
+  val="$(printf '%s' "$val" | tr '\n\r' '  ')"
+  file="$(state_file "$name")"
+  tmp="$file.tmp.$$"
+  if [ -f "$file" ]; then
+    awk -v k="$key" 'index($0, k "=") != 1 { print }' "$file" > "$tmp"
+  else
+    : > "$tmp"
+  fi
+  printf '%s=%s\n' "$key" "$val" >> "$tmp"
+  mv "$tmp" "$file"
+}
+
+# ---------- 锁 ----------
+
+lock_project() { # NAME
+  mkdir "$LOCK_DIR/$1.lock" 2>/dev/null
+}
+
+unlock_project() { # NAME
+  rmdir "$LOCK_DIR/$1.lock" 2>/dev/null || true
+}
+
+# ---------- 脱敏 ----------
+
+# 把密码、token 字面量与任意 glpat-* 形式的凭据替换为 ***
+redact() {
+  awk -v p="${SVN_PASSWORD:-}" -v t="${GITLAB_TOKEN:-}" '
+    function repl(s, needle,   out, i) {
+      if (needle == "") return s
+      out = ""
+      while ((i = index(s, needle)) > 0) {
+        out = out substr(s, 1, i - 1) "***"
+        s = substr(s, i + length(needle))
+      }
+      return out s
+    }
+    {
+      line = $0
+      line = repl(line, p)
+      line = repl(line, t)
+      gsub(/glpat-[A-Za-z0-9_-]+/, "***", line)
+      print line
+    }
+  '
+}
+
+# ---------- 项目选择 ----------
+
+select_projects() {
+  local names out n wanted
+  names="$(parse_projects "$(projects_file)" | cut -f1)"
+  [ -n "$names" ] || return 0
+
+  if [ -n "${PROJECTS_FILTER:-}" ]; then
+    for wanted in $PROJECTS_FILTER; do
+      if ! printf '%s\n' "$names" | grep -qx "$wanted"; then
+        log_error "清单中不存在项目: $wanted"
+        return 1
+      fi
+    done
+    out=""
+    for n in $names; do
+      case " $PROJECTS_FILTER " in
+        *" $n "*) out="$out $n" ;;
+      esac
+    done
+    names="${out# }"
+  fi
+
+  if [ -n "${FROM_PROJECT:-}" ]; then
+    out=""
+    local skip=1
+    for n in $names; do
+      if [ "$skip" = "1" ]; then
+        [ "$n" = "$FROM_PROJECT" ] && skip=0
+        continue
+      fi
+      out="$out $n"
+    done
+    names="${out# }"
+  fi
+
+  [ -n "$names" ] || return 0
+  printf '%s\n' $names
+}
+
+# ---------- 步骤分派 ----------
+
+step_file_for() { # CMD
+  local f
+  case "$1" in
+    check)   f="10-check.sh" ;;
+    authors) f="20-authors.sh" ;;
+    fetch)   f="30-fetch.sh" ;;
+    verify)  f="40-verify.sh" ;;
+    push)    f="50-push.sh" ;;
+    report)  f="90-report.sh" ;;
+    *)       f="$1.sh" ;;
+  esac
+  printf '%s/%s' "${STEPS_DIR:-$SVN2GIT_ROOT/steps}" "$f"
+}
+
+load_step() { # CMD
+  local f
+  f="$(step_file_for "$1")"
+  [ -f "$f" ] || return 1
+  # shellcheck disable=SC1090
+  . "$f"
+}
+
+# ---------- 单项目执行 ----------
+
+run_one() { # CMD NAME
+  local cmd="$1" name="$2" log rc
+  PROJECT="$name"
+  SVN_URL="$(lookup_url "$name" 2>/dev/null || true)"
+  if [ -z "$SVN_URL" ]; then
+    log_error "$name: 清单中找不到该项目"
+    return 1
+  fi
+
+  if [ "${DRY_RUN:-0}" = "1" ]; then
+    printf 'WOULD RUN %s %s\n' "$cmd" "$name" >&2
+    return 0
+  fi
+
+  if ! lock_project "$name"; then
+    log_warn "$name: 已被其它进程锁定，跳过"
+    return 0
+  fi
+
+  if ! declare -F step_one >/dev/null 2>&1; then
+    log_error "内部错误: 步骤 $cmd 未定义 step_one"
+    unlock_project "$name"
+    return 1
+  fi
+
+  log="$(project_log "$name" "$cmd")"
+  : > "$log"
+  printf '== %s %s @ %s\n' "$cmd" "$name" "$(now_iso)" >> "$log"
+
+  step_one >> "$log" 2>&1
+  rc=$?
+
+  if [ "$rc" -eq 0 ]; then
+    state_set "$name" "${cmd}_status" "ok"
+    state_set "$name" "${cmd}_error" ""
+  else
+    state_set "$name" "${cmd}_status" "fail"
+    state_set "$name" "${cmd}_error" "$(tail -n 5 "$log" | redact)"
+  fi
+  state_set "$name" "updated_at" "$(now_iso)"
+
+  if [ "${VERBOSE:-0}" = "1" ]; then
+    cat "$log" >&2
+  fi
+
+  unlock_project "$name"
+  return "$rc"
+}
+
+run_step() { # CMD
+  local cmd="$1" names jobs
+  names="$(select_projects)" || return 1
+  [ -n "$names" ] || { log_warn "没有选中任何项目"; return 0; }
+
+  jobs="${JOBS:-1}"
+  case "$cmd" in
+    check|fetch|verify) ;;
+    *) jobs=1 ;;
+  esac
+
+  if [ "$jobs" -gt 1 ]; then
+    printf '%s\n' $names | xargs -P "$jobs" -n 1 "$SVN2GIT_ROOT/svn2git" __worker "$cmd" || true
+  else
+    local name
+    for name in $names; do
+      ( run_one "$cmd" "$name" ) || true
+    done
+  fi
+
+  STEP_FAILED=$(grep -l "^${cmd}_status=fail" "$STATE_DIR"/*.meta 2>/dev/null | wc -l | tr -d ' ')
+  [ -n "$STEP_FAILED" ] || STEP_FAILED=0
+  if [ "${DRY_RUN:-0}" != "1" ]; then
+    printf '%s\n' "$STEP_FAILED" > "$STATE_DIR/.last_run"
+  fi
+  return 0
 }
