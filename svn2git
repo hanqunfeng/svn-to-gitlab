@@ -135,6 +135,22 @@ if [ "$CMD" = "__worker" ]; then
   exit $?
 fi
 
+cmd_status() {
+  local f name plan fetch verify push
+  printf '%-28s %-8s %-8s %-8s %-8s\n' "项目" "计划" "拉取" "校验" "推送"
+  for f in "$STATE_DIR"/*.meta; do
+    [ -f "$f" ] || continue
+    name="$(basename "$f" .meta)"
+    plan="$(state_get "$name" plan_status)"
+    fetch="$(state_get "$name" fetch_status)"
+    verify="$(state_get "$name" verify_status)"
+    push="$(state_get "$name" push_status)"
+    printf '%-28s %-8s %-8s %-8s %-8s\n' \
+      "$name" "${plan:--}" "${fetch:--}" "${verify:--}" "${push:--}"
+  done
+  return 0
+}
+
 case "$CMD" in
   check|authors|fetch|verify|push|report)
     load_step "$CMD" || { log_error "步骤未实现: $CMD"; exit 2; }
@@ -147,6 +163,9 @@ case "$CMD" in
     exit "$STEP_RC"
     ;;
   all|status|clean)
+    case "$CMD" in
+      status) cmd_status; exit 0 ;;
+    esac
     log_error "命令尚未接入: $CMD"
     exit 2
     ;;

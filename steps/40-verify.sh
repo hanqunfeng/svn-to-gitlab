@@ -1,0 +1,104 @@
+# shellcheck shell=bash
+# verify：只读校验本地仓库健康度与 revision 区间；不改历史。
+# 计划 vs 实际的不一致分两级：区间错乱 → fail；过期/落后 → warn。
+
+if [ -z "${SVN2GIT_ROOT:-}" ]; then
+  SVN2GIT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+fi
+# shellcheck disable=SC1091
+. "$SVN2GIT_ROOT/lib/git.sh"
+
+vlog_fail() { # MESSAGE
+  log_error "$1"
+  return 1
+}
+
+step_one() {
+  local name="$PROJECT" url="$SVN_URL" dir="$PROJECTS_DIR/$PROJECT"
+  local branch head_sha svn_sha last_msg last_url last_rev
+  local start end fstart fend warn=""
+
+  if ! git_is_repo "$dir"; then
+    vlog_fail "$name: 本地没有 git 仓库，请先跑 fetch" || return 1
+  fi
+  if [ -z "$(git_svn_url "$dir")" ]; then
+    vlog_fail "$name: $dir 不是 git-svn 仓库（缺少 svn-remote.svn.url）" || return 1
+  fi
+  if [ "$(git_count "$dir")" -eq 0 ]; then
+    vlog_fail "$name: 仓库没有任何提交，请重跑 fetch" || return 1
+  fi
+  if ! git_worktree_clean "$dir"; then
+    vlog_fail "$name: 工作区不干净，请先提交或清理后再校验" || return 1
+  fi
+
+  # 分支与 git-svn 远端的一致性
+  branch="$(cfg MAIN_BRANCH "master")"
+  if ! git -C "$dir" show-ref --verify --quiet "refs/heads/$branch"; then
+    vlog_fail "$name: 主分支 $branch 不存在" || return 1
+  fi
+  head_sha="$(git_head_sha "$dir")"
+  svn_sha="$(git -C "$dir" rev-parse refs/remotes/git-svn 2>/dev/null)"
+  if [ -z "$svn_sha" ]; then
+    vlog_fail "$name: 缺少 refs/remotes/git-svn，仓库不完整" || return 1
+  fi
+  if [ "$head_sha" != "$svn_sha" ] && ! git -C "$dir" merge-base --is-ancestor "$svn_sha" "$head_sha" 2>/dev/null; then
+    vlog_fail "$name: 主分支与 git-svn 远端已分叉（HEAD ${head_sha:0:8} / git-svn ${svn_sha:0:8}）" || return 1
+  fi
+
+  # 末提交必须带 git-svn-id，且 URL 与清单一致
+  last_msg="$(git -C "$dir" log --format=%B -n 1 2>/dev/null)"
+  last_url="$(printf '%s' "$last_msg" | sed -n 's/.*git-svn-id: \(.*\)@[0-9][0-9]* .*/\1/p' | head -n 1)"
+  last_rev="$(git_svn_id_rev "$last_msg")"
+  if [ -z "$last_rev" ]; then
+    vlog_fail "$name: 末提交缺少 git-svn-id（可能被本地提交覆盖）" || return 1
+  fi
+  if [ -n "$last_url" ] && [ "$last_url" != "$url" ]; then
+    vlog_fail "$name: 末提交的 git-svn-id URL [$last_url] 与清单 [$url] 不一致" || return 1
+  fi
+
+  # 区间对比：以 fetch 实际导入的区间为准
+  start="$(state_get "$name" start_rev)"
+  end="$(state_get "$name" end_rev)"
+  fstart="$(state_get "$name" fetched_start_rev)"
+  fend="$(state_get "$name" fetched_end_rev)"
+  if [ -z "$fstart" ] || [ -z "$fend" ]; then
+    if git_first_last_svn_rev "$dir"; then
+      fstart="$GIT_FIRST_REV"
+      fend="$GIT_LAST_REV"
+      state_set "$name" fetched_start_rev "$fstart"
+      state_set "$name" fetched_end_rev "$fend"
+    fi
+  fi
+
+  if [ -n "$start" ] && [ -n "$fend" ] && [ "$fend" -lt "$start" ] 2>/dev/null; then
+    vlog_fail "$name: 区间错乱 —— 末提交 r$fend 早于计划起始 r$start" || return 1
+  fi
+  if [ -n "$start" ] && [ "$fstart" != "$start" ]; then
+    warn="$warn；实际起始 r$fstart != 计划 r$start（可 --force-reclone 重建）"
+  fi
+  if [ -n "$end" ] && [ -n "$fend" ]; then
+    if [ "$fend" -lt "$end" ]; then
+      warn="$warn；还有变更未拉取（本地到 r$fend，计划到 r$end），建议重跑 fetch"
+    elif [ "$fend" -gt "$end" ]; then
+      warn="$warn；计划落后于 SVN（本地到 r$fend，计划到 r$end，属正常），可 --refresh-plan"
+    fi
+  fi
+
+  if [ "$(cfg VERIFY_FSCK "false")" = "true" ]; then
+    if ! git -C "$dir" fsck --no-progress </dev/null >/dev/null 2>&1; then
+      vlog_fail "$name: git fsck 发现问题" || return 1
+    fi
+  fi
+
+  state_set "$name" commits "$(git_count "$dir")"
+  state_set "$name" head_sha "$head_sha"
+  state_set "$name" last_commit_rev "$last_rev"
+  state_set "$name" verify_warn "${warn#；}"
+  log_info "$name: 校验通过，$(state_get "$name" commits) 个提交，末提交 r$last_rev${warn:+（$warn）}"
+  return 0
+}
+
+step_main() {
+  run_step verify
+  return 0
+}
