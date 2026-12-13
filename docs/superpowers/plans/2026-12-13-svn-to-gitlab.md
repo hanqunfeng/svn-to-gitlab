@@ -6,13 +6,13 @@
 
 **Architecture:** `svn2git <step>` 是唯一入口，把工作切成 check（规划）→ authors（可选映射）→ fetch（clone/续拉）→ verify → push → report 六步。步骤之间不共享内存，只通过 `$WORK_DIR/state/<name>.meta` 与磁盘上的 git 仓库通信，因此任一步都能单独、重复执行。
 
-**Tech Stack:** bash（兼容 macOS 自带 3.2）、git 2.56 / git-svn、svn 1.15、curl；测试只用 bash + 本地 `svnadmin` fixture，GitLab API 用 python3 写的 mock server（仅测试）。
+**Tech Stack:** bash 5.2+（Amazon Linux 2023 默认；本地 5.3）、git 2.56 / git-svn、svn 1.15、curl；测试只用 bash + 本地 `svnadmin` fixture，GitLab API 用 python3 写的 mock server（仅测试）。
 
 **Spec:** `docs/superpowers/specs/2026-12-13-svn-to-gitlab-design.md`
 
 ## Global Constraints
 
-- **bash 3.2 兼容**：禁用 `mapfile`/`readarray`、`wait -n`、关联数组（`declare -A`）、`${var^^}`/`${var,,}`、`&>`、`coproc`。索引数组、`[[ ]]`、`local` 可用。
+- **bash 5.2+ 目标**：不需要照顾 3.2。为可读性仍避免 `declare -A` 之外的花哨写法；`$var` 后接中文时优先写 `${var}`（避免歧义，非硬性要求）。
 - 入口脚本用 `set -u`；`lib/*.sh` 被 source，**禁止**在其中写 `set -e`（会让预期的非零返回直接退出）。错误路径一律显式 `|| die "..."`。
 - 外部依赖只允许：`git`、`git-svn`、`svn`、`curl`、`awk`、`sed`、`grep`、`tr`、`mktemp`、`date`、`python3`（仅测试）、`svnadmin`（仅 fixture）。
 - 敏感值（`SVN_PASSWORD`、`GITLAB_TOKEN`）**不得**出现在日志、报告、git remote URL、`.git/config` 中；所有输出经 `redact`。

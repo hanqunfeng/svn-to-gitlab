@@ -16,7 +16,8 @@
 **脚本不会创建分组**。建组是运维决策，只做一次：GitLab → 目标父组 → New subgroup。
 
 本机依赖：`git`（含 `git-svn`）、`svn`、`curl`、`awk`/`sed`/`grep`。
-macOS 自带 bash 3.2 可直接运行。
+目标环境：bash 5.2+（Amazon Linux 2023 自带 5.2.15，本地 5.3.x）。
+脚本避开了 bash 4 专有语法，更老的 bash 通常也能跑，但不作为验收条件。
 
 ## 快速开始
 

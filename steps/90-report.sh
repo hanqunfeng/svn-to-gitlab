@@ -83,6 +83,24 @@ report_group_of() { # NAME
   fi
 }
 
+# Markdown 表格单元格：转义竖线，避免表格错列
+md_cell() {
+  printf '%s' "$1" | sed 's/|/\\|/g'
+}
+
+# 失败项目对应的日志文件（找不到时退回日志目录）
+report_log_of() { # NAME
+  local name="$1" s f
+  for s in push verify fetch authors check; do
+    f="$LOG_DIR/$name-$s.log"
+    if [ -f "$f" ]; then
+      printf '%s' "$f"
+      return 0
+    fi
+  done
+  printf '%s' "$LOG_DIR"
+}
+
 step_one() {
   report_csv_row "$PROJECT"
   printf '%s\n' "$PROJECT" >> "$REPORT_DIR/.names.$$"
@@ -93,7 +111,7 @@ step_main() {
   local stamp csv md f name group out
   if [ "${DRY_RUN:-0}" = "1" ]; then
     run_step report
-    return 0
+    return
   fi
 
   mkdir -p "$REPORT_DIR"
@@ -130,7 +148,7 @@ step_main() {
         [ "$(report_group_of "$name")" = "$group" ] || continue
         printf '| %s | r%s..r%s | %s | %s |\n' \
           "$name" "$(state_get "$name" start_rev)" "$(state_get "$name" end_rev)" \
-          "$(state_get "$name" commits)" "$(state_get "$name" gitlab_url)"
+          "$(state_get "$name" commits)" "$(md_cell "$(state_get "$name" gitlab_url)")"
       done
       printf '\n'
     done
@@ -139,12 +157,14 @@ step_main() {
     for name in $REPORT_PROJECTS_LIST; do
       [ "$(report_group_of "$name")" = "失败" ] || continue
       out="$out
-- **$name**: $(report_error_of "$name" | redact)（日志目录: $LOG_DIR）"
+- **$name**: $(md_cell "$(report_error_of "$name" | redact)")（日志: $(report_log_of "$name")）"
     done
     if [ -n "$out" ]; then printf '%s\n' "${out# }"; else printf '无\n'; fi
   } > "$md"
 
   rm -f "$REPORT_DIR/.rows.$$" "$REPORT_DIR/.names.$$"
+  # report 是只读汇总：本次运行没有项目步骤失败，不能让上一步的残留计数影响退出码
+  printf '0\n' > "$STATE_DIR/.last_run"
   log_info "报告已生成: $csv"
   log_info "           $md"
   return 0

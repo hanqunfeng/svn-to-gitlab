@@ -31,7 +31,8 @@ git_svn_id_rev() { # TEXT
 # 设置 GIT_FIRST_REV / GIT_LAST_REV（从实际导入历史解析，不信计划快照）
 git_first_last_svn_rev() { # DIR
   local dir="$1" first last first_msg last_msg
-  first="$(git -C "$dir" log --format=%H --reverse 2>/dev/null | head -n 1)"
+  # 取根提交不需要遍历整条历史（大仓库下 --reverse 很慢）
+  first="$(git -C "$dir" rev-list --max-parents=0 HEAD 2>/dev/null | head -n 1)"
   last="$(git -C "$dir" log --format=%H -n 1 2>/dev/null)"
   GIT_FIRST_REV=""
   GIT_LAST_REV=""
@@ -94,6 +95,7 @@ git_push_branch() { # DIR BRANCH [EXTRA...]
   fi
 }
 
+# 读本地 origin/<branch> 跟踪引用（push -u 已写入），不发起网络请求，也不依赖凭据
 git_remote_sha() { # DIR BRANCH
-  git -C "$1" ls-remote origin "refs/heads/$2" 2>/dev/null | awk '{print $1}' | head -n 1
+  git -C "$1" rev-parse --verify --quiet "refs/remotes/origin/$2" 2>/dev/null
 }

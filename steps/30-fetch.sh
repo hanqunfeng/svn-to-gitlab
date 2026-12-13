@@ -28,8 +28,10 @@ maybe_rename_branch() { # DIR
 }
 
 step_one() {
-  local name="$PROJECT" url="$SVN_URL" dir="$PROJECTS_DIR/$PROJECT"
+  local name="$PROJECT" url="$SVN_URL" dir
   local start end rev_mode authors logwin start_opt have t0 t1
+
+  dir="$(project_dir_or_die "$name")" || return 1
 
   start="$(state_get "$name" start_rev)"
   end="$(state_get "$name" end_rev)"
@@ -44,7 +46,7 @@ step_one() {
 
   if [ "${FORCE_RECLONE:-0}" = "1" ] && [ -e "$dir" ]; then
     if [ "${ASSUME_YES:-0}" != "1" ]; then
-      log_error "$name: --force-reclone 会删除 $dir，需要同时加 --yes"
+      log_error "$name: --force-reclone 会删除 ${dir}，需要同时加 --yes"
       return 1
     fi
     log_warn "$name: 删除旧仓库 $dir"
@@ -57,7 +59,7 @@ step_one() {
     else
       start_opt="$start"
     fi
-    log_info "$name: clone $url（起始 ${start_opt:-HEAD}，模式 ${rev_mode:-all}）"
+    log_info "$name: clone ${url}（起始 ${start_opt:-HEAD}，模式 ${rev_mode:-all}）"
     if ! git_clone "$url" "$dir" "$start_opt" "$authors" "$logwin"; then
       log_error "$name: git svn clone 失败"
       return 1
@@ -107,16 +109,15 @@ step_one() {
 
   if [ "$rev_mode" != "all" ] && [ "$GIT_FIRST_REV" != "$start" ]; then
     state_set "$name" warn "start_rev_mismatch"
-    log_warn "$name: 实际首提交 r$GIT_FIRST_REV != 计划起始 r$start（复用了旧仓库？）"
+    log_warn "$name: 实际首提交 r$GIT_FIRST_REV != 计划起始 r${start}（复用了旧仓库？）"
   else
     state_set "$name" warn ""
   fi
 
-  log_info "$name: 完成，$(state_get "$name" commits) 个提交，r$GIT_FIRST_REV..r$GIT_LAST_REV，耗时 $((t1 - t0))s"
+  log_info "$name: 完成，$(state_get "$name" commits) 个提交，r$GIT_FIRST_REV..r${GIT_LAST_REV}，耗时 $((t1 - t0))s"
   return 0
 }
 
 step_main() {
   run_step fetch
-  return 0
 }

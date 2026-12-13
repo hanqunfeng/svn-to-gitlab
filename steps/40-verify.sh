@@ -16,7 +16,7 @@ vlog_fail() { # MESSAGE
 step_one() {
   local name="$PROJECT" url="$SVN_URL" dir="$PROJECTS_DIR/$PROJECT"
   local branch head_sha svn_sha last_msg last_url last_rev
-  local start end fstart fend warn=""
+  local start end fstart fend warn="" rmode changes commits
 
   if ! git_is_repo "$dir"; then
     vlog_fail "$name: 本地没有 git 仓库，请先跑 fetch" || return 1
@@ -73,14 +73,16 @@ step_one() {
   if [ -n "$start" ] && [ -n "$fend" ] && [ "$fend" -lt "$start" ] 2>/dev/null; then
     vlog_fail "$name: 区间错乱 —— 末提交 r$fend 早于计划起始 r$start" || return 1
   fi
-  if [ -n "$start" ] && [ "$fstart" != "$start" ]; then
-    warn="$warn；实际起始 r$fstart != 计划 r$start（可 --force-reclone 重建）"
+  # 全量模式下 start_rev 固定为 1，与实际首提交不同属正常，不要误导用户重建
+  rmode="$(state_get "$name" rev_mode)"
+  if [ -n "$start" ] && [ "$rmode" != "all" ] && [ "$fstart" != "$start" ]; then
+    warn="${warn}；实际起始 r$fstart != 计划 r${start}（可 --force-reclone 重建）"
   fi
   if [ -n "$end" ] && [ -n "$fend" ]; then
     if [ "$fend" -lt "$end" ]; then
-      warn="$warn；还有变更未拉取（本地到 r$fend，计划到 r$end），建议重跑 fetch"
+      warn="${warn}；还有变更未拉取（本地到 r${fend}，计划到 r${end}），建议重跑 fetch"
     elif [ "$fend" -gt "$end" ]; then
-      warn="$warn；计划落后于 SVN（本地到 r$fend，计划到 r$end，属正常），可 --refresh-plan"
+      warn="${warn}；计划落后于 SVN（本地到 r${fend}，计划到 r${end}，属正常），可 --refresh-plan"
     fi
   fi
 
@@ -90,15 +92,26 @@ step_one() {
     fi
   fi
 
-  state_set "$name" commits "$(git_count "$dir")"
+  # 历史明显缺失（提交数不到 SVN 变更数一半）时单独告警
+  commits="$(git_count "$dir")"
+  changes="$(state_get "$name" svn_changes)"
+  case "$changes" in
+    ""|*[!0-9]*) ;;
+    *)
+      if [ "$changes" -gt 1 ] && [ "$commits" -lt $((changes / 2)) ]; then
+        warn="${warn}；提交数 $commits 明显少于 SVN 变更数 ${changes}（可能丢了历史）"
+      fi
+      ;;
+  esac
+
+  state_set "$name" commits "$commits"
   state_set "$name" head_sha "$head_sha"
   state_set "$name" last_commit_rev "$last_rev"
   state_set "$name" verify_warn "${warn#；}"
-  log_info "$name: 校验通过，$(state_get "$name" commits) 个提交，末提交 r$last_rev${warn:+（$warn）}"
+  log_info "$name: 校验通过，$(state_get "$name" commits) 个提交，末提交 r$last_rev${warn:+（${warn}）}"
   return 0
 }
 
 step_main() {
   run_step verify
-  return 0
 }

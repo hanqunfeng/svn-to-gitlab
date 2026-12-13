@@ -39,7 +39,7 @@ step_main() {
   raw="$WORK_DIR/.authors.raw"
   if [ "${DRY_RUN:-0}" = "1" ]; then
     run_step authors
-    return 0
+    return
   fi
 
   : > "$raw"
@@ -64,6 +64,6 @@ step_main() {
     added=$((added + 1))
   done
   rm -f "$raw"
-  log_info "作者映射: 新增 $added 条 → $target（请人工核对邮箱/姓名）"
+  log_info "作者映射: 新增 $added 条 → ${target}（请人工核对邮箱/姓名）"
   return 0
 }

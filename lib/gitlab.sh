@@ -27,8 +27,19 @@ gitlab_url_https() { # NAME
 }
 
 gitlab_url_ssh() { # NAME
-  local tpl
-  tpl="$(cfg GITLAB_SSH_URL_TEMPLATE "git@{host}:{group}/{name}.git")"
+  local tpl host
+  tpl="$(cfg GITLAB_SSH_URL_TEMPLATE "")"
+  host="$(gitlab_host)"
+  case "$host" in
+    *:*)
+      # 带端口时 scp 语法 git@host:port:group/x.git 非法，改用 ssh:// URL
+      if [ -z "$tpl" ] || [ "$tpl" = "git@{host}:{group}/{name}.git" ]; then
+        printf 'ssh://git@%s/%s/%s.git' "$host" "$(cfg GITLAB_GROUP "")" "$1"
+        return 0
+      fi
+      ;;
+  esac
+  [ -n "$tpl" ] || tpl="git@{host}:{group}/{name}.git"
   render_template "$tpl" "$1"
 }
 
@@ -60,14 +71,17 @@ urlencode_path() { # PATH
 
 # 内部：执行 curl，响应体写入 FILE，状态码打印到 stdout。
 _gitlab_curl() { # METHOD PATH BODY OUTFILE
-  local method="$1" path="$2" body="$3" out="$4" token url args
+  local method="$1" path="$2" body="$3" out="$4" token url args hdr
   token="$(cfg GITLAB_TOKEN "")"
   if [ -z "$token" ]; then
     log_error "缺少 GITLAB_TOKEN"
     return 1
   fi
   url="$(gitlab_api_base)$path"
-  args=(-sS -X "$method" -H "PRIVATE-TOKEN: $token" -H "Content-Type: application/json")
+  # token 走 0600 临时头部文件，不放进 argv
+  hdr="$(mktemp "${TMPDIR:-/tmp}/svn2git-hdr.XXXXXX")"
+  printf 'PRIVATE-TOKEN: %s\n' "$token" > "$hdr"
+  args=(-sS -X "$method" -H "@$hdr" -H "Content-Type: application/json")
   if [ -n "$body" ]; then
     args=("${args[@]}" --data "$body")
   fi
@@ -76,8 +90,10 @@ _gitlab_curl() { # METHOD PATH BODY OUTFILE
   if ! curl "${args[@]}" > "$out.raw" 2>"$out.err"; then
     log_error "curl 失败: $method $url"
     redact < "$out.err" >&2
+    rm -f "$hdr"
     return 1
   fi
+  rm -f "$hdr"
   tail -n 1 "$out.raw" | tr -dc '0-9'
   sed '$d' "$out.raw" > "$out"
 }
@@ -121,7 +137,7 @@ gitlab_group_id() { # GROUP
     if [ "$API_CODE" = "404" ]; then
       log_error "分组不存在: $1"
     else
-      log_error "查询分组失败（HTTP $API_CODE）: $1"
+      log_error "查询分组失败（HTTP ${API_CODE}）: $1"
     fi
     return 1
   fi
@@ -149,7 +165,7 @@ gitlab_ensure_project() { # NAME
     return 0
   fi
   if [ "$API_CODE" != "404" ]; then
-    log_error "查询项目失败（HTTP $API_CODE）: $group/$name"
+    log_error "查询项目失败（HTTP ${API_CODE}）: $group/$name"
     return 1
   fi
 
@@ -163,7 +179,7 @@ gitlab_ensure_project() { # NAME
     "$name" "$name" "$ns_id" "$(cfg GITLAB_VISIBILITY "private")")"
 
   if ! gitlab_request POST "/projects" "$payload"; then
-    log_error "创建项目失败（HTTP $API_CODE）: $group/$name"
+    log_error "创建项目失败（HTTP ${API_CODE}）: $group/$name"
     printf '%s\n' "$API_BODY" | redact >&2
     return 1
   fi

@@ -157,7 +157,42 @@ lookup_url() { # NAME
   local name="$1" file
   file="$(projects_file)"
   [ -f "$file" ] || { log_error "清单文件不存在: $file"; return 1; }
-  parse_projects "$file" | awk -F'\t' -v n="$name" '$1 == n { print $2; found = 1 } END { exit(found ? 0 : 1) }'
+  parse_projects "$file" | awk -F'\t' -v n="$name" '$1 == n { print $2; exit }' | grep .
+}
+
+# 校验清单并把错误直接抛出（所有步骤入口统一调用）
+require_valid_projects() {
+  validate_projects "$(projects_file)"
+}
+
+# 项目名对应的目录，并确保它落在 PROJECTS_DIR 之内（防 ../ 越界删除）
+project_dir_or_die() { # NAME
+  local name="$1" dir="$PROJECTS_DIR/$1"
+  case "$name" in
+    ""|*[!A-Za-z0-9._-]*)
+      log_error "非法项目名: [$name]"
+      return 1
+      ;;
+  esac
+  case "$dir" in
+    "$PROJECTS_DIR"/*) ;;
+    *)
+      log_error "拒绝操作越界路径: $dir"
+      return 1
+      ;;
+  esac
+  printf '%s' "$dir"
+}
+
+# SVN_CONFIG_DIR 的绝对路径（为空则输出空串）
+svn_config_dir_abs() {
+  local d
+  d="$(cfg SVN_CONFIG_DIR "")"
+  [ -n "$d" ] || return 0
+  case "$d" in
+    /*) printf '%s' "$d" ;;
+    *)  printf '%s/%s' "$SVN2GIT_ROOT" "${d#./}" ;;
+  esac
 }
 
 # 从 authors 文件里取出 "name = ..." 左侧的 name
@@ -206,12 +241,33 @@ state_set() { # NAME KEY VALUE
 
 # ---------- 锁 ----------
 
+# 锁目录里写 PID；持有者已不存在则接管，避免崩溃后永久跳过。
 lock_project() { # NAME
-  mkdir "$LOCK_DIR/$1.lock" 2>/dev/null
+  local lock="$LOCK_DIR/$1.lock" owner
+  if mkdir "$lock" 2>/dev/null; then
+    printf '%s\n' "$$" > "$lock/pid"
+    return 0
+  fi
+  owner="$(cat "$lock/pid" 2>/dev/null || true)"
+  case "$owner" in
+    ""|*[!0-9]*) ;;   # 没有 PID 的旧锁：按陈旧处理
+    *)
+      if kill -0 "$owner" 2>/dev/null; then
+        return 1      # 持有者还活着
+      fi
+      ;;
+  esac
+  log_warn "$1: 清理陈旧锁（持有者 ${owner:-未知} 已不存在）"
+  rm -rf "$lock"
+  if mkdir "$lock" 2>/dev/null; then
+    printf '%s\n' "$$" > "$lock/pid"
+    return 0
+  fi
+  return 1
 }
 
 unlock_project() { # NAME
-  rmdir "$LOCK_DIR/$1.lock" 2>/dev/null || true
+  rm -rf "$LOCK_DIR/$1.lock" 2>/dev/null || true
 }
 
 # ---------- 脱敏 ----------
@@ -274,8 +330,30 @@ select_projects() {
     names="${out# }"
   fi
 
+  if [ -n "${PROJECTS_EXCLUDE:-}" ]; then
+    out=""
+    for n in $names; do
+      case " $PROJECTS_EXCLUDE " in
+        *" $n "*) continue ;;
+      esac
+      out="$out $n"
+    done
+    names="${out# }"
+  fi
+
   [ -n "$names" ] || return 0
   printf '%s\n' $names
+}
+
+# 列出某步骤处于指定状态的项目（用于排除失败项目）
+projects_with_status() { # CMD STATUS
+  local cmd="$1" want="$2" f name
+  for f in "$STATE_DIR"/*.meta; do
+    [ -f "$f" ] || continue
+    name="$(basename "$f" .meta)"
+    [ "$(state_get "$name" "${cmd}_status")" = "$want" ] && printf '%s\n' "$name"
+  done
+  return 0
 }
 
 # ---------- 步骤分派 ----------
@@ -320,12 +398,16 @@ run_one() { # CMD NAME
 
   if ! lock_project "$name"; then
     log_warn "$name: 已被其它进程锁定，跳过"
-    return 0
+    state_set "$name" "${cmd}_status" "locked"
+    return 1
   fi
+  # 任何异常退出（含 Ctrl-C）都要释放锁，避免项目被永久跳过
+  trap 'unlock_project "$name"' EXIT INT TERM
 
   if ! declare -F step_one >/dev/null 2>&1; then
     log_error "内部错误: 步骤 $cmd 未定义 step_one"
     unlock_project "$name"
+    trap - EXIT INT TERM
     return 1
   fi
 
@@ -333,8 +415,13 @@ run_one() { # CMD NAME
   : > "$log"
   printf '== %s %s @ %s\n' "$cmd" "$name" "$(now_iso)" >> "$log"
 
-  step_one >> "$log" 2>&1
-  rc=$?
+  if [ "${VERBOSE:-0}" = "1" ]; then
+    step_one 2>&1 | tee -a "$log"
+    rc=${PIPESTATUS[0]}
+  else
+    step_one >> "$log" 2>&1
+    rc=$?
+  fi
 
   if [ "$rc" -eq 0 ]; then
     state_set "$name" "${cmd}_status" "ok"
@@ -342,22 +429,23 @@ run_one() { # CMD NAME
   else
     state_set "$name" "${cmd}_status" "fail"
     state_set "$name" "${cmd}_error" "$(tail -n 5 "$log" | redact)"
-    log_error "$name: $cmd 失败 — $(grep -v '^$' "$log" | tail -n 1 | redact)（日志: $log）"
+    log_error "$name: $cmd 失败 — $(grep -v '^$' "$log" | tail -n 1 | redact)（日志: ${log}）"
   fi
   state_set "$name" "updated_at" "$(now_iso)"
 
-  if [ "${VERBOSE:-0}" = "1" ]; then
-    cat "$log" >&2
-  fi
-
   unlock_project "$name"
+  trap - EXIT INT TERM
   return "$rc"
 }
 
 run_step() { # CMD
   local cmd="$1" names jobs
   names="$(select_projects)" || return 1
-  [ -n "$names" ] || { log_warn "没有选中任何项目"; return 0; }
+  if [ -z "$names" ]; then
+    log_warn "没有选中任何项目"
+    [ "${DRY_RUN:-0}" = "1" ] || printf '0\n' > "$STATE_DIR/.last_run"
+    return 0
+  fi
 
   jobs="${JOBS:-1}"
   case "$cmd" in
@@ -378,7 +466,7 @@ run_step() { # CMD
   local name f
   for name in $names; do
     f="$(state_file "$name")"
-    if [ -f "$f" ] && grep -q "^${cmd}_status=fail" "$f"; then
+    if [ -f "$f" ] && grep -qE "^${cmd}_status=(fail|locked)" "$f"; then
       STEP_FAILED=$((STEP_FAILED + 1))
     fi
   done

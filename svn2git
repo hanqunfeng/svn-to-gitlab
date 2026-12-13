@@ -117,7 +117,8 @@ if [ -f "$ENV_FILE" ]; then
 fi
 
 PROJECTS_FILTER="${PROJECTS_FILTER# }"
-export PROJECTS_FILTER FROM_PROJECT DRY_RUN VERBOSE ASSUME_YES FAIL_FAST REFRESH_PLAN FORCE_RECLONE
+PROJECTS_EXCLUDE="${PROJECTS_EXCLUDE:-}"
+export PROJECTS_FILTER PROJECTS_EXCLUDE FROM_PROJECT DRY_RUN VERBOSE ASSUME_YES FAIL_FAST REFRESH_PLAN FORCE_RECLONE
 export JOBS="${JOBS:-1}"
 export ENV_FILE
 
@@ -154,8 +155,24 @@ cmd_status() {
 
 last_failed_count() {
   local n
+  [ -f "$STATE_DIR/.last_run" ] || { printf '0'; return 0; }
   n="$(tr -dc '0-9' < "$STATE_DIR/.last_run" 2>/dev/null || true)"
   printf '%s' "${n:-0}"
+}
+
+# 把某步骤失败的项目排除在后续步骤之外（spec：单项目失败不放大成多次）
+exclude_failed_of() { # STEP
+  local nm list
+  list="$(projects_with_status "$1" fail)"
+  [ -n "$list" ] || return 0
+  for nm in $list; do
+    case " $PROJECTS_EXCLUDE " in
+      *" $nm "*) ;;
+      *) PROJECTS_EXCLUDE="$PROJECTS_EXCLUDE $nm" ;;
+    esac
+  done
+  PROJECTS_EXCLUDE="${PROJECTS_EXCLUDE# }"
+  export PROJECTS_EXCLUDE
 }
 
 cmd_all() {
@@ -170,19 +187,21 @@ cmd_all() {
   for s in $steps; do
     log_info "==> $s"
     load_step "$s" || { log_error "步骤未实现: $s"; exit 2; }
-    step_main
-    rc=$?
+    rc=0
+    step_main || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      log_error "$s: 无法执行（清单/项目选择/前置校验失败），中止"
+      exit 1
+    fi
     failed="$(last_failed_count)"
     if [ "${failed:-0}" -gt 0 ]; then
       total=$((total + failed))
       log_warn "$s: $failed 个项目失败"
+      exclude_failed_of "$s"
       if [ "${FAIL_FAST:-0}" = "1" ]; then
         log_error "--fail-fast：中止后续步骤"
         exit 1
       fi
-    fi
-    if [ "$rc" -ne 0 ] && [ "${FAIL_FAST:-0}" = "1" ]; then
-      exit 1
     fi
   done
 
@@ -211,7 +230,7 @@ cmd_clean() {
       log_error "$name: 清单中不存在该项目"
       exit 2
     fi
-    dir="$PROJECTS_DIR/$name"
+    dir="$(project_dir_or_die "$name")" || exit 2
     if [ "${DRY_RUN:-0}" = "1" ]; then
       printf 'WOULD DELETE %s\n' "$dir" >&2
       continue
@@ -232,15 +251,25 @@ cmd_clean() {
 }
 
 case "$CMD" in
-  check|authors|fetch|verify|push|report)
+  check|authors|fetch|verify|push)
+    # 每个步骤入口都校验清单：重复/非法项目名不能等到中途才炸
+    require_valid_projects || exit 1
     load_step "$CMD" || { log_error "步骤未实现: $CMD"; exit 2; }
-    step_main
-    STEP_RC=$?
-    LAST_FAILED="$(tr -dc '0-9' < "$STATE_DIR/.last_run" 2>/dev/null || true)"
-    if [ -n "$LAST_FAILED" ] && [ "$LAST_FAILED" != "0" ]; then
+    STEP_RC=0
+    step_main || STEP_RC=$?
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+      exit "$STEP_RC"
+    fi
+    if [ "$STEP_RC" -ne 0 ]; then
       exit 1
     fi
-    exit "$STEP_RC"
+    [ "$(last_failed_count)" -gt 0 ] && exit 1
+    exit 0
+    ;;
+  report)
+    load_step report || { log_error "步骤未实现: report"; exit 2; }
+    step_main || exit 1
+    exit 0
     ;;
   all|status|clean)
     case "$CMD" in

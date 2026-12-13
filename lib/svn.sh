@@ -21,25 +21,29 @@ svn_opts_echo() {
   printf '%s' "${SVN_OPTS[*]}"
 }
 
-# SVN_CONFIG_DIR 的绝对路径（为空则输出空串）
-svn_config_dir_abs() {
-  local d
-  d="$(cfg SVN_CONFIG_DIR "")"
-  [ -n "$d" ] || return 0
-  case "$d" in
-    /*) printf '%s' "$d" ;;
-    *)  printf '%s/%s' "$SVN2GIT_ROOT" "${d#./}" ;;
-  esac
+# SVN_CONFIG_DIR 的绝对路径由 lib/common.sh 提供（fetch 只 source git.sh 也要能用）。
+
+# SVN 查询超时包装：有 timeout/gtimeout 时限时，并统一 </dev/null 防止无 tty 挂死。
+svn_run() { # ARGS...
+  local t
+  t="$(cfg SVN_QUERY_TIMEOUT "")"
+  if [ -n "$t" ] && command -v timeout >/dev/null 2>&1; then
+    timeout "$t" svn "$@" </dev/null
+  elif [ -n "$t" ] && command -v gtimeout >/dev/null 2>&1; then
+    gtimeout "$t" svn "$@" </dev/null
+  else
+    svn "$@" </dev/null
+  fi
 }
 
 svn_repo_head() { # URL
   svn_opts_init
-  svn info --show-item revision "${SVN_OPTS[@]}" "$1" 2>/dev/null
+  svn_run info --show-item revision "${SVN_OPTS[@]}" "$1" 2>/dev/null
 }
 
 svn_last_changed() { # URL
   svn_opts_init
-  svn info --show-item last-changed-revision "${SVN_OPTS[@]}" "$1" 2>/dev/null
+  svn_run info --show-item last-changed-revision "${SVN_OPTS[@]}" "$1" 2>/dev/null
 }
 
 # 探测某路径最近 LIMIT 次变更；LIMIT=0 表示取全部历史。
@@ -55,9 +59,9 @@ svn_probe() { # URL LIMIT
   PROBE_DEGRADED=0
 
   if [ "$limit" -gt 0 ]; then
-    xml="$(svn log -l "$limit" -q --xml "${SVN_OPTS[@]}" "$url" 2>&1)" || ok=1
+    xml="$(svn_run log -l "$limit" -q --xml "${SVN_OPTS[@]}" "$url" 2>&1)" || ok=1
   else
-    xml="$(svn log -q --xml "${SVN_OPTS[@]}" "$url" 2>&1)" || ok=1
+    xml="$(svn_run log -q --xml "${SVN_OPTS[@]}" "$url" 2>&1)" || ok=1
   fi
   if [ "$ok" -ne 0 ]; then
     log_error "svn log 失败: $url"
@@ -97,7 +101,7 @@ svn_probe() { # URL LIMIT
 svn_looks_like_layout_root() { # URL
   local listing
   svn_opts_init
-  listing="$(svn ls "${SVN_OPTS[@]}" "$1" 2>/dev/null)" || return 1
+  listing="$(svn_run ls "${SVN_OPTS[@]}" "$1" 2>/dev/null)" || return 1
   printf '%s\n' "$listing" | grep -qxE 'trunk/|branches/|tags/'
 }
 

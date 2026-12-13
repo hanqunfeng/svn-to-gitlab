@@ -34,7 +34,7 @@ check_authors() { # AUTHORS_CSV
     fi
   done
   if [ -n "$missing" ]; then
-    AUTHOR_MISSING_ERROR="缺少作者: ${missing#,}（请补进 $f）"
+    AUTHOR_MISSING_ERROR="缺少作者: ${missing#,}（请补进 ${f}）"
     return 1
   fi
   return 0
@@ -67,17 +67,8 @@ step_one() {
   cached_status="$(state_get "$name" plan_status)"
   cached_url="$(state_get "$name" svn_url)"
 
-  # 1) 计划缓存：状态 ok 且 URL 未变且未要求刷新
-  if [ "$cached_status" = "ok" ] && [ "$cached_url" = "$url" ] && [ "${REFRESH_PLAN:-0}" != "1" ]; then
-    if ! check_authors "$(state_get "$name" authors)"; then
-      mark_plan_fail "$name" "$AUTHOR_MISSING_ERROR"
-      return 1
-    fi
-    log_info "$name: 复用已存计划 r$(state_get "$name" start_rev)..r$(state_get "$name" end_rev)"
-    return 0
-  fi
-
-  # 2) 认证组合校验（整批一次），随后预热凭证缓存
+  # 1) 认证组合校验（整批一次），随后预热凭证缓存
+  #    必须放在计划缓存判断之前：否则复用旧计划时会跳过校验，问题拖到 fetch 才暴露
   if [ "$AUTH_CHECKED" != "1" ]; then
     if ! svn_auth_validate "$url"; then
       mark_plan_fail "$name" "$AUTH_ERROR"
@@ -87,7 +78,7 @@ step_one() {
     AUTH_CHECKED=1
   fi
 
-  # 2.5) GitLab 分组前置校验（有 token 且要建仓时，整批一次）
+  # 2) GitLab 分组前置校验（有 token 且要建仓时，整批一次）
   if [ "$GROUP_CHECKED" != "1" ] \
      && [ "$(cfg GITLAB_CREATE_PROJECT "true")" = "true" ] \
      && [ -n "$(cfg GITLAB_TOKEN "")" ]; then
@@ -98,9 +89,19 @@ step_one() {
     fi
   fi
 
-  # 3) 布局根防护
+  # 3) 计划缓存：状态 ok 且 URL 未变且未要求刷新
+  if [ "$cached_status" = "ok" ] && [ "$cached_url" = "$url" ] && [ "${REFRESH_PLAN:-0}" != "1" ]; then
+    if ! check_authors "$(state_get "$name" authors)"; then
+      mark_plan_fail "$name" "$AUTHOR_MISSING_ERROR"
+      return 1
+    fi
+    log_info "$name: 复用已存计划 r$(state_get "$name" start_rev)..r$(state_get "$name" end_rev)"
+    return 0
+  fi
+
+  # 4) 布局根防护
   if svn_looks_like_layout_root "$url" && [ "$(cfg CHECK_ALLOW_NON_TRUNK "false")" != "true" ]; then
-    mark_plan_fail "$name" "拒绝布局根 URL（顶层含 trunk/branches/tags）: $url；确需迁移请设 CHECK_ALLOW_NON_TRUNK=true"
+    mark_plan_fail "$name" "拒绝布局根 URL（顶层含 trunk/branches/tags）: ${url}；确需迁移请设 CHECK_ALLOW_NON_TRUNK=true"
     return 1
   fi
 
@@ -135,7 +136,7 @@ step_one() {
   fi
 
   if [ "$mode" != "all" ] && [ "$PROBE_DEGRADED" = "1" ]; then
-    log_info "$name: 路径变更数 $PROBE_COUNT < limit $limit，退化为全量拉取"
+    log_info "$name: 路径变更数 $PROBE_COUNT < limit ${limit}，退化为全量拉取"
     mode="all"
   fi
 
@@ -144,7 +145,7 @@ step_one() {
   else
     start_rev="$PROBE_START_REV"
     if [ "$PROBE_END_REV" != "$last" ]; then
-      log_warn "$name: 探测期间 SVN 有新提交（探测末条 r$PROBE_END_REV，路径上界 r$last），end_rev 取 r$last"
+      log_warn "$name: 探测期间 SVN 有新提交（探测末条 r${PROBE_END_REV}，路径上界 r${last}），end_rev 取 r$last"
     fi
   fi
 
@@ -172,7 +173,7 @@ step_one() {
   state_set "$name" plan_at "$(now_iso)"
 
   check_disk_space
-  log_info "$name: 计划 r$start_rev..r$last（$PROBE_COUNT 次变更，模式 $mode）"
+  log_info "$name: 计划 r$start_rev..r${last}（$PROBE_COUNT 次变更，模式 ${mode}）"
   return 0
 }
 
@@ -192,7 +193,8 @@ build_plan_tsv() {
 }
 
 step_main() {
-  run_step check
-  build_plan_tsv
+  run_step check || return 1
+  # --dry-run 不产生任何写入（包括 plan.tsv）
+  [ "${DRY_RUN:-0}" = "1" ] || build_plan_tsv
   return 0
 }

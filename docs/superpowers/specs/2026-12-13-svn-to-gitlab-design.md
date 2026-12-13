@@ -404,7 +404,7 @@ error=
 
 ## 11. 并发与可移植性
 
-- 代码必须在 **bash 3.2** 下跑（macOS 默认）：不用关联数组、`mapfile`、`wait -n`、`${v,,}`；用 `tr`/`awk`/`cut` 代替。
+- 代码目标 **bash 5.2+**（Amazon Linux 2023 默认；本地 5.3.x）。为可读性仍避免 bash 4 专有写法，但不是硬性验收条件。
 - 并发只用于 `check` / `fetch` / `verify`，通过 `xargs -P "$JOBS"` 起子进程；子进程入口是 `svn2git __worker <step> <name>`（隐藏命令）。
 - `push` 与 `report` 串行：避免 GitLab 限流与报告读半成品。
 - 凭证预热在 `check` 里**串行**完成（一次运行只做一次，含 `svn info` 探测），预热成功后才允许 `JOBS>1`。

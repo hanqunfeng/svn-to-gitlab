@@ -10,14 +10,17 @@ fi
 # shellcheck disable=SC1091
 . "$SVN2GIT_ROOT/lib/gitlab.sh"
 
-# HTTPS 推送时用 credential.helper 提供 token，不写进 URL 或 .git/config
+# HTTPS 推送时用 credential.helper 提供 token，不写进 URL 或 .git/config。
+# token 经环境变量传给 helper，避免出现在 argv（ps -ef 可见）
 push_opts_init() { # TRANSPORT
   local token
   GIT_PUSH_OPTS=()
   [ "$1" = "https" ] || return 0
   token="$(cfg GITLAB_TOKEN "")"
   [ -n "$token" ] || return 0
-  GIT_PUSH_OPTS=(-c "credential.helper=!f() { echo username=oauth2; echo password=$token; }; f")
+  GITLAB_TOKEN="$token"
+  export GITLAB_TOKEN
+  GIT_PUSH_OPTS=(-c 'credential.helper=!f() { echo username=oauth2; echo password=$GITLAB_TOKEN; }; f')
 }
 
 push_once() { # DIR BRANCH URL TRANSPORT FORCE
@@ -69,10 +72,20 @@ step_one() {
   fi
   [ -n "$url" ] || { log_error "$name: 推送地址为空（检查 URL 模板与 API 响应）"; return 1; }
 
+  # https 推送必须有 token；否则 git 只会给出含糊的认证失败（file:// 模板不受影响）
+  if [ "$transport" = "https" ] && [ -z "$(cfg GITLAB_TOKEN "")" ]; then
+    case "$url" in
+      https://*)
+        log_error "$name: https 推送需要 GITLAB_TOKEN（scope: api + write_repository），或改 GITLAB_PUSH_PROTOCOL=ssh"
+        return 1
+        ;;
+    esac
+  fi
+
   [ "$(cfg PUSH_FORCE "false")" = "true" ] && force="1" || force="0"
   t0="$(date +%s)"
 
-  log_info "$name: 推送 → $url（$transport）"
+  log_info "$name: 推送 → ${url}（${transport}）"
   push_once "$dir" "$branch" "$url" "$transport" "$force"
   printf '%s\n' "$PUSH_OUT" | redact
 
@@ -80,7 +93,12 @@ step_one() {
      && [ "$(cfg PUSH_413_FALLBACK_SSH "true")" = "true" ] \
      && push_error_is_413 "$PUSH_OUT"; then
     log_warn "$name: HTTPS 推送失败（413/RPC），改用 SSH 重试"
-    url="$(gitlab_url_ssh "$name")"
+    # 回退优先用 API 返回的权威 ssh 地址，其次才是模板
+    if [ -n "${GL_SSH_URL:-}" ]; then
+      url="$GL_SSH_URL"
+    else
+      url="$(gitlab_url_ssh "$name")"
+    fi
     push_once "$dir" "$branch" "$url" "ssh" "$force"
     printf '%s\n' "$PUSH_OUT" | redact
     [ "$PUSH_RC" -eq 0 ] && transport="ssh-fallback"
@@ -112,14 +130,14 @@ step_one() {
 
   t1="$(date +%s)"
   state_set "$name" pushed_sha "$remote_sha"
-  state_set "$name" gitlab_url "$url"
+  # 优先记录 GitLab 的 web_url（API 有返回时），报告里给人点开用
+  state_set "$name" gitlab_url "${GL_WEB_URL:-$url}"
   state_set "$name" push_transport "$transport"
   state_set "$name" push_seconds "$((t1 - t0))"
-  log_info "$name: 推送完成 ${remote_sha:0:8}（$transport，$((t1 - t0))s）"
+  log_info "$name: 推送完成 ${remote_sha:0:8}（${transport}，$((t1 - t0))s）"
   return 0
 }
 
 step_main() {
   run_step push
-  return 0
 }
