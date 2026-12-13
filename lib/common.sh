@@ -374,8 +374,14 @@ run_step() { # CMD
     done
   fi
 
-  STEP_FAILED=$(grep -l "^${cmd}_status=fail" "$STATE_DIR"/*.meta 2>/dev/null | wc -l | tr -d ' ')
-  [ -n "$STEP_FAILED" ] || STEP_FAILED=0
+  STEP_FAILED=0
+  local name f
+  for name in $names; do
+    f="$(state_file "$name")"
+    if [ -f "$f" ] && grep -q "^${cmd}_status=fail" "$f"; then
+      STEP_FAILED=$((STEP_FAILED + 1))
+    fi
+  done
   if [ "${DRY_RUN:-0}" != "1" ]; then
     printf '%s\n' "$STEP_FAILED" > "$STATE_DIR/.last_run"
   fi

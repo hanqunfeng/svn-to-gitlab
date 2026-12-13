@@ -21,6 +21,17 @@ svn_opts_echo() {
   printf '%s' "${SVN_OPTS[*]}"
 }
 
+# SVN_CONFIG_DIR 的绝对路径（为空则输出空串）
+svn_config_dir_abs() {
+  local d
+  d="$(cfg SVN_CONFIG_DIR "")"
+  [ -n "$d" ] || return 0
+  case "$d" in
+    /*) printf '%s' "$d" ;;
+    *)  printf '%s/%s' "$SVN2GIT_ROOT" "${d#./}" ;;
+  esac
+}
+
 svn_repo_head() { # URL
   svn_opts_init
   svn info --show-item revision "${SVN_OPTS[@]}" "$1" 2>/dev/null

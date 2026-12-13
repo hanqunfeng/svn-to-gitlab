@@ -347,9 +347,9 @@ git commit -m "feat: check step computes per-path revision plan with caching"
 - [ ] **Step 1: 写失败测试 `tests/unit/test-fetch.sh`**
 
 基于 fixture，`limit=10`（全量）：
-1. 首次 `fetch --project projA` → `projects/projA` 是 git 仓库，`commits` == `5`，`fetched_start_rev` == `2`，`fetched_end_rev` == `6`。
-2. 不加任何新提交直接再跑 → 退出码 0，`commits` 仍是 `5`（幂等，不重复建历史）。
-3. 向 fixture 的 A 再提交一次后跑 `fetch` → `commits` == `6`，`fetched_end_rev` == `11`（续拉）。
+1. 首次 `fetch --project projA` → `projects/projA` 是 git 仓库，`commits` == `6`（r1 建目录与文件也算一个提交），`fetched_start_rev` == `1`，`fetched_end_rev` == `6`。
+2. 不加任何新提交直接再跑 → 退出码 0，`commits` 仍是 `6`（幂等，不重复建历史）。
+3. 向 fixture 的 A 再提交一次后跑 `fetch` → `commits` == `7`，`fetched_end_rev` == `11`（续拉）。
 4. 把 `projects/projA` 的 `svn-remote.svn.url` 改成别的值 → `fetch` 失败，`fetch_error` 含 `同名不同源`。
 5. 在 `projects/projB` 处放一个普通目录（`mkdir`，非 git）→ `fetch` 失败，`fetch_error` 含 `--force-reclone`。
 6. 加 `--force-reclone --yes` → projB 被重建为 git 仓库且 `fetch_status=ok`。
