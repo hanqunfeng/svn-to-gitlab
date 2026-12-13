@@ -1,5 +1,24 @@
 #!/usr/bin/env bash
-# SVN → GitLab 批量迁移入口。
+# ============================================================================
+# svn2git —— SVN trunk → GitLab 批量迁移入口。
+#
+# 用法概要：
+#   ./svn2git <command> [options]
+#   commands: check | authors | fetch | verify | push | report | all | status | clean
+#
+# 工作目录产物布局（paths_init 派生，$WORK_DIR 默认 ./work）：
+#   $WORK_DIR/projects/<名>/     本地 git-svn 仓库
+#   $WORK_DIR/state/<名>.meta    每项目键值状态（进度唯一记忆）
+#   $WORK_DIR/logs/<名>-<步>.log 单项目步骤日志
+#   $WORK_DIR/reports/           CSV / Markdown 报告
+#   $WORK_DIR/plan.tsv           check 汇总计划表
+#   $WORK_DIR/plan/<名>.revs     可选完整 revision 列表
+#   $WORK_DIR/.locks/<名>.lock/  项目级互斥锁
+#
+# 本文件职责：
+#   解析 CLI、加载 .env、初始化路径，再分派到 steps/*.sh 的 step_main，
+#   或执行 all / status / clean / 并发 __worker。
+# ============================================================================
 set -u
 
 SVN2GIT_ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -124,6 +143,7 @@ export ENV_FILE
 
 paths_init
 
+# 并发 worker：由 xargs -P 调用，形如 svn2git __worker <step> <name>
 if [ "$CMD" = "__worker" ]; then
   set -- $EXTRA
   WSTEP="${1:-}"
@@ -137,6 +157,7 @@ if [ "$CMD" = "__worker" ]; then
   exit $?
 fi
 
+# 只读打印各项目 plan/fetch/verify/push 状态列。
 cmd_status() {
   local f name plan fetch verify push
   printf '%-28s %-8s %-8s %-8s %-8s\n' "项目" "计划" "拉取" "校验" "推送"
@@ -153,6 +174,7 @@ cmd_status() {
   return 0
 }
 
+# 读上一步 run_step 写入的失败计数（$STATE_DIR/.last_run）。
 last_failed_count() {
   local n
   [ -f "$STATE_DIR/.last_run" ] || { printf '0'; return 0; }
@@ -175,6 +197,7 @@ exclude_failed_of() { # STEP
   export PROJECTS_EXCLUDE
 }
 
+# 流水线：check → [authors] → fetch → verify → push → report
 cmd_all() {
   local steps="check fetch verify push report" s rc failed total=0
   case "$(cfg AUTHORS_FILE "")" in
@@ -213,6 +236,8 @@ cmd_all() {
   return 0
 }
 
+# 删除单个项目本地仓库，并清空 fetch/verify/push 状态（保留 plan 标记为 clean）。
+# 需要 --project 与 --yes；不删 .meta 文件本身，便于 status 仍能看到项目。
 cmd_clean() {
   local name dir
   if [ -z "${PROJECTS_FILTER# }" ]; then

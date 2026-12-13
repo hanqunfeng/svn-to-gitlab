@@ -1,6 +1,18 @@
 # shellcheck shell=bash
-# 公共库：配置、日志、清单解析、路径派生。
+# ============================================================================
+# common.sh —— 公共库：配置、日志、清单、路径、state、锁、脱敏、步骤分派。
+#
 # 被 source 使用；禁止在本文件里 set -e（会吞掉预期的非零返回）。
+#
+# 主要导出的路径变量（paths_init 之后）：
+#   WORK_DIR PROJECTS_DIR STATE_DIR LOG_DIR REPORT_DIR PLAN_DIR LOCK_DIR
+#
+# 产物约定（跨步骤共享）：
+#   $STATE_DIR/<项目>.meta     键值对，原子写入（state_set）；删它等于忘记进度
+#   $LOG_DIR/<项目>-<步骤>.log run_one 每次覆盖写
+#   $LOCK_DIR/<项目>.lock/     mkdir 互斥；崩溃后可被陈旧 PID 清理接管
+#   $STATE_DIR/.last_run       最近一次 run_step 的失败项目数
+# ============================================================================
 
 SVN2GIT_ROOT="${SVN2GIT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 
@@ -17,6 +29,8 @@ die() {
 
 # ---------- 配置 ----------
 
+# 加载 FILE：默认值 < .env < 已存在的外部环境变量（环境优先）。
+# 通过临时文件记录调用前已设置的键，source 后再写回。
 load_env() { # FILE —— 默认值 < .env < 外部环境变量
   local file="$1" keys k had saved line
   [ -f "$file" ] || { log_error "配置文件不存在: $file"; return 1; }
@@ -43,12 +57,14 @@ load_env() { # FILE —— 默认值 < .env < 外部环境变量
   rm -f "$saved"
 }
 
+# 读配置键；未设置时返回 DEFAULT。stdout 输出生效值。
 cfg() { # KEY DEFAULT → 输出生效值（环境变量优先于默认值）
   local key="$1" default="${2:-}" val=""
   eval "val=\"\${$key:-\$default}\""
   printf '%s' "$val"
 }
 
+# 根据 WORK_DIR 派生所有产物子目录并 export；非 dry-run 时 mkdir -p。
 paths_init() {
   local base="$SVN2GIT_ROOT"
   local work
@@ -72,6 +88,7 @@ paths_init() {
 
 # ---------- 清单 ----------
 
+# 解析 PROJECTS_FILE 为绝对路径。
 projects_file() {
   local f
   f="$(cfg PROJECTS_FILE "./projects.list")"
@@ -94,7 +111,8 @@ parse_projects() { # FILE
   ' "$file"
 }
 
-# 只校验，不输出正常数据；有问题逐条报错并 exit 1。
+# 只校验，不输出正常数据；有问题逐条报错并 return 1。
+# 检查：列数、项目名字符集、协议白名单、重名。
 validate_projects() { # FILE
   local file="${1:-$(projects_file)}"
   local nf name url rc=0 parsed names dups
@@ -153,6 +171,7 @@ validate_projects() { # FILE
   return "$rc"
 }
 
+# 按项目名查 trunk URL；找不到则 return 非 0。
 lookup_url() { # NAME
   local name="$1" file
   file="$(projects_file)"
@@ -160,12 +179,12 @@ lookup_url() { # NAME
   parse_projects "$file" | awk -F'\t' -v n="$name" '$1 == n { print $2; exit }' | grep .
 }
 
-# 校验清单并把错误直接抛出（所有步骤入口统一调用）
+# 校验清单并把错误直接抛出（所有步骤入口统一调用）。
 require_valid_projects() {
   validate_projects "$(projects_file)"
 }
 
-# 项目名对应的目录，并确保它落在 PROJECTS_DIR 之内（防 ../ 越界删除）
+# 项目名对应的目录，并确保它落在 PROJECTS_DIR 之内（防 ../ 越界删除）。
 project_dir_or_die() { # NAME
   local name="$1" dir="$PROJECTS_DIR/$1"
   case "$name" in
@@ -184,7 +203,7 @@ project_dir_or_die() { # NAME
   printf '%s' "$dir"
 }
 
-# SVN_CONFIG_DIR 的绝对路径（为空则输出空串）
+# SVN_CONFIG_DIR 的绝对路径（为空则输出空串）。
 svn_config_dir_abs() {
   local d
   d="$(cfg SVN_CONFIG_DIR "")"
@@ -195,7 +214,7 @@ svn_config_dir_abs() {
   esac
 }
 
-# 从 authors 文件里取出 "name = ..." 左侧的 name
+# 从 authors 文件里取出 "name = ..." 左侧的 name（每行一个）。
 author_names_in_file() { # FILE
   local file="$1"
   [ -f "$file" ] || return 0
@@ -208,16 +227,19 @@ now_iso() {
   date +%Y-%m-%dT%H:%M:%S%z
 }
 
+# 单项目步骤日志路径：$LOG_DIR/<NAME>-<STEP>.log
 project_log() { # NAME STEP
   printf '%s/%s-%s.log' "$LOG_DIR" "$1" "$2"
 }
 
 # ---------- state ----------
+# 格式：每行 KEY=VALUE；state_set 先过滤旧键再追加，最后 mv 原子替换。
 
 state_file() { # NAME
   printf '%s/%s.meta' "$STATE_DIR" "$1"
 }
 
+# 读键；文件不存在或键缺失时输出空串并 return 0。
 state_get() { # NAME KEY
   local file
   file="$(state_file "$1")"
@@ -225,6 +247,7 @@ state_get() { # NAME KEY
   awk -v k="$2" 'index($0, k "=") == 1 { v = substr($0, length(k) + 2) } END { printf "%s", v }' "$file"
 }
 
+# 写键；VALUE 内换行会被压成空格，避免破坏一行一键格式。
 state_set() { # NAME KEY VALUE
   local name="$1" key="$2" val="${3:-}" file tmp
   val="$(printf '%s' "$val" | tr '\n\r' '  ')"
@@ -242,6 +265,7 @@ state_set() { # NAME KEY VALUE
 # ---------- 锁 ----------
 
 # 锁目录里写 PID；持有者已不存在则接管，避免崩溃后永久跳过。
+# 成功 return 0；仍被活进程占用 return 1。
 lock_project() { # NAME
   local lock="$LOCK_DIR/$1.lock" owner
   if mkdir "$lock" 2>/dev/null; then
@@ -272,7 +296,7 @@ unlock_project() { # NAME
 
 # ---------- 脱敏 ----------
 
-# 把密码、token 字面量与任意 glpat-* 形式的凭据替换为 ***
+# 把密码、token 字面量与任意 glpat-* 形式的凭据替换为 ***（stdin → stdout）。
 redact() {
   awk -v p="${SVN_PASSWORD:-}" -v t="${GITLAB_TOKEN:-}" '
     function repl(s, needle,   out, i) {
@@ -296,6 +320,8 @@ redact() {
 
 # ---------- 项目选择 ----------
 
+# 按清单顺序选出本次要处理的项目名（空格分隔一行）。
+# 过滤顺序：PROJECTS_FILTER → FROM_PROJECT（跳过该名及之前）→ PROJECTS_EXCLUDE。
 select_projects() {
   local names out n wanted
   names="$(parse_projects "$(projects_file)" | cut -f1)"
@@ -345,7 +371,7 @@ select_projects() {
   printf '%s\n' $names
 }
 
-# 列出某步骤处于指定状态的项目（用于排除失败项目）
+# 列出某步骤处于指定状态的项目（用于 all 里排除失败项目）。
 projects_with_status() { # CMD STATUS
   local cmd="$1" want="$2" f name
   for f in "$STATE_DIR"/*.meta; do
@@ -358,6 +384,7 @@ projects_with_status() { # CMD STATUS
 
 # ---------- 步骤分派 ----------
 
+# 命令名 → steps/ 下脚本路径。
 step_file_for() { # CMD
   local f
   case "$1" in
@@ -372,6 +399,7 @@ step_file_for() { # CMD
   printf '%s/%s' "${STEPS_DIR:-$SVN2GIT_ROOT/steps}" "$f"
 }
 
+# source 对应步骤脚本（定义 step_one / step_main）。
 load_step() { # CMD
   local f
   f="$(step_file_for "$1")"
@@ -382,6 +410,8 @@ load_step() { # CMD
 
 # ---------- 单项目执行 ----------
 
+# 跑单个项目的一步：加锁 → 调 step_one → 写状态/日志 → 解锁。
+# dry-run 时只打印 WOULD RUN，不调 step_one。
 run_one() { # CMD NAME
   local cmd="$1" name="$2" log rc
   PROJECT="$name"
@@ -438,6 +468,10 @@ run_one() { # CMD NAME
   return "$rc"
 }
 
+# 对选中项目批量执行某步骤；写 $STATE_DIR/.last_run 为失败数。
+# JOBS>1 时仅 check/fetch/verify 走 xargs 并发；其余强制串行。
+# 单项目失败不中断整批（除非外层 --fail-fast）；本函数始终 return 0
+#（清单选择失败除外 return 1）。
 run_step() { # CMD
   local cmd="$1" names jobs
   names="$(select_projects)" || return 1

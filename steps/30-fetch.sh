@@ -1,6 +1,37 @@
 # shellcheck shell=bash
-# fetch：目录缺失 → clone；存在 → git svn fetch + ff merge。
-# 只通过 state 与磁盘仓库通信，可重复执行。
+# ============================================================================
+# fetch —— 目录缺失则 git svn clone；已存在则 git svn fetch + ff-only merge。
+#
+# 职责：
+#   按 check 产出的 start_rev/end_rev/rev_mode 把 SVN trunk 拉成本地 git-svn 仓库，
+#   并回写实际导入区间、提交数、HEAD SHA。可中断后续拉。
+#
+# 输入产物 / 依赖：
+#   - $STATE_DIR/<项目>.meta ……………需要 start_rev、end_rev；读取 rev_mode
+#   - AUTHORS_FILE（可选）……………传给 git svn --authors-file
+#   - $PROJECTS_DIR/<项目>/ ……………已有仓库时走续拉；URL 必须与清单一致
+#   - SVN 凭证缓存 / SVN_CONFIG_DIR …git-svn 认证（check 阶段通常已预热）
+#
+# 输出产物：
+#   - $PROJECTS_DIR/<项目>/ ……………完整 git-svn 工作树（主产物，体积最大）
+#   - $STATE_DIR/<项目>.meta ……………更新：
+#       fetched_start_rev, fetched_end_rev, commits, head_sha,
+#       fetch_seconds, warn；以及 run_one 写入的 fetch_status / fetch_error
+#   - $LOG_DIR/<项目>-fetch.log ………单项目日志
+#   - $STATE_DIR/.last_run ……………本步失败项目数
+#
+# 重跑说明：
+#   - 默认可重复执行：仓库已在则 fetch + ff merge，不会删目录。
+#   - 强制重建：--force-reclone --yes（会 rm -rf 本地仓库后重新 clone）。
+#   - 一般不必手工清理；若仓库损坏/同名不同源，用 clean --project X --yes
+#     或 --force-reclone --yes，不要只删 .meta（会丢进度记忆但目录仍在）。
+#   - 续拉不会自动缩短区间；计划变了（--refresh-plan）后若首提交对不上，
+#     state.warn=start_rev_mismatch，需要重建才与新计划对齐。
+#   - --dry-run：不 clone、不 fetch、不改 state。
+#
+# 依赖步骤：check（有 start_rev/end_rev）；建议先跑 authors（若启用 AUTHORS_FILE）
+# 网络：读 SVN（git-svn）
+# ============================================================================
 
 if [ -z "${SVN2GIT_ROOT:-}" ]; then
   SVN2GIT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -8,6 +39,7 @@ fi
 # shellcheck disable=SC1091
 . "$SVN2GIT_ROOT/lib/git.sh"
 
+# 解析 AUTHORS_FILE 绝对路径；未配置则输出空。
 resolve_authors_file() {
   local f
   f="$(cfg AUTHORS_FILE "")"
@@ -18,7 +50,7 @@ resolve_authors_file() {
   esac
 }
 
-# 主分支改名（幂等，仅在 MAIN_BRANCH != master 且 master 存在时）
+# 主分支改名（幂等）：仅当 MAIN_BRANCH != master 且本地仍有 master 时执行。
 maybe_rename_branch() { # DIR
   local dir="$1" branch
   branch="$(cfg MAIN_BRANCH "master")"
@@ -27,6 +59,7 @@ maybe_rename_branch() { # DIR
   git -C "$dir" branch -m master "$branch"
 }
 
+# 单项目拉取入口。
 step_one() {
   local name="$PROJECT" url="$SVN_URL" dir
   local start end rev_mode authors logwin start_opt have t0 t1
@@ -44,6 +77,7 @@ step_one() {
   logwin="$(cfg SVN_LOG_WINDOW_SIZE "1000")"
   t0="$(date +%s)"
 
+  # 强制重建：删掉本地仓库后走 clone 路径
   if [ "${FORCE_RECLONE:-0}" = "1" ] && [ -e "$dir" ]; then
     if [ "${ASSUME_YES:-0}" != "1" ]; then
       log_error "$name: --force-reclone 会删除 ${dir}，需要同时加 --yes"
@@ -54,6 +88,7 @@ step_one() {
   fi
 
   if [ ! -e "$dir" ]; then
+    # 全量模式不加 -r；limit 模式从 start_rev:HEAD
     if [ "$rev_mode" = "all" ]; then
       start_opt=""
     else

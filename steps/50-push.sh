@@ -1,6 +1,36 @@
 # shellcheck shell=bash
-# push：建远端（后续 Task 9 接入 GitLab API）、推送、413 回退、推送后校验。
-# 前置：verify_status=ok。
+# ============================================================================
+# push —— 可选创建 GitLab 项目，推送主分支，413 时回退 SSH，并做推送后 SHA 校验。
+#
+# 职责：
+#   要求 verify_status=ok；有 token 时用 API ensure 远端仓，再 git push。
+#   HTTPS 遇 413/RPC failed 可自动改走 SSH。推送成功后写 pushed_sha / gitlab_url。
+#
+# 输入产物 / 依赖：
+#   - $PROJECTS_DIR/<项目>/ ……………本地 git-svn 仓库（必需）
+#   - $STATE_DIR/<项目>.meta ……………需要 verify_status=ok
+#   - GitLab API（可选）………………GITLAB_TOKEN + GITLAB_CREATE_PROJECT 时建仓/查仓
+#   - SSH 公钥或 HTTPS token ………推送认证（协议由 GITLAB_PUSH_PROTOCOL 决定）
+#
+# 输出产物：
+#   - GitLab 远端仓库 …………………可能新建；分支指向与本地 HEAD 相同的 SHA
+#   - 本地 origin remote ……………由 git_ensure_remote 重写为本次推送 URL
+#   - $STATE_DIR/<项目>.meta ……………更新：
+#       pushed_sha, gitlab_url, push_transport, push_seconds；
+#       run_one 写入 push_status / push_error
+#   - $LOG_DIR/<项目>-push.log ………单项目日志
+#   - $STATE_DIR/.last_run ……………本步失败项目数
+#
+# 重跑说明：
+#   - 默认可重复执行：远端已同步（快进/已是同一 SHA）视为成功。
+#   - 不需要清理本地产物；远端历史冲突时默认失败，确认可覆盖后再设
+#     PUSH_FORCE=true（强推，慎用）。
+#   - 不要为了「重推」删本地仓库；只重跑 push 即可。
+#   - --dry-run：不建仓、不推送、不改 state。
+#
+# 依赖步骤：verify（verify_status=ok）
+# 网络：写 GitLab（API + git push）
+# ============================================================================
 
 if [ -z "${SVN2GIT_ROOT:-}" ]; then
   SVN2GIT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -11,7 +41,7 @@ fi
 . "$SVN2GIT_ROOT/lib/gitlab.sh"
 
 # HTTPS 推送时用 credential.helper 提供 token，不写进 URL 或 .git/config。
-# token 经环境变量传给 helper，避免出现在 argv（ps -ef 可见）
+# token 经环境变量传给 helper，避免出现在 argv（ps -ef 可见）。
 push_opts_init() { # TRANSPORT
   local token
   GIT_PUSH_OPTS=()
@@ -23,6 +53,7 @@ push_opts_init() { # TRANSPORT
   GIT_PUSH_OPTS=(-c 'credential.helper=!f() { echo username=oauth2; echo password=$GITLAB_TOKEN; }; f')
 }
 
+# 配置 origin 并推送一次；结果写入 PUSH_OUT / PUSH_RC（始终 return 0，由调用方判 rc）。
 push_once() { # DIR BRANCH URL TRANSPORT FORCE
   local dir="$1" branch="$2" url="$3" transport="$4" force="$5"
   push_opts_init "$transport"
@@ -35,6 +66,7 @@ push_once() { # DIR BRANCH URL TRANSPORT FORCE
   return 0
 }
 
+# 单项目推送入口。
 step_one() {
   local name="$PROJECT" dir="$PROJECTS_DIR/$PROJECT" branch transport url
   local force t0 t1 remote_sha gl_sha vs
@@ -89,6 +121,7 @@ step_one() {
   push_once "$dir" "$branch" "$url" "$transport" "$force"
   printf '%s\n' "$PUSH_OUT" | redact
 
+  # HTTPS 413 / RPC failed → 自动改走 SSH 再试一次
   if [ "$PUSH_RC" -ne 0 ] && [ "$transport" = "https" ] \
      && [ "$(cfg PUSH_413_FALLBACK_SSH "true")" = "true" ] \
      && push_error_is_413 "$PUSH_OUT"; then

@@ -1,8 +1,20 @@
 # shellcheck shell=bash
-# svn 探测：按路径的 revision 区间、作者、布局识别、认证校验。
-# 被 source 使用；不要在本文件里 set -e。
+# ============================================================================
+# svn.sh —— SVN 探测封装：revision 区间、作者、布局识别、认证校验与凭证预热。
+#
+# 被 source 使用；不要在本文件里 set -e。依赖 lib/common.sh（cfg / log_* / redact）。
+#
+# 主要副作用：
+#   svn_probe 设置全局：PROBE_START_REV PROBE_END_REV PROBE_COUNT
+#                       PROBE_AUTHORS PROBE_REVS PROBE_DEGRADED
+#   svn_auth_validate 失败时设置 AUTH_ERROR
+#   svn_prime_credentials 可能写入 SVN_CONFIG_DIR / ~/.subversion 凭证缓存
+#
+# 本库本身不写 $WORK_DIR 下的迁移产物；产物由 steps/10-check.sh 落盘。
+# ============================================================================
 
-# 构建公共选项到索引数组 SVN_OPTS（bash 3.2 兼容）
+# 构建公共选项到索引数组 SVN_OPTS（bash 3.2 兼容）。
+# 始终含 --non-interactive；按需追加 --username / --config-dir。
 svn_opts_init() {
   local user config_dir
   SVN_OPTS=("--non-interactive")
@@ -16,12 +28,10 @@ svn_opts_init() {
   esac
 }
 
-# 供调试/日志用：把选项数组拼成一行
+# 供调试/日志用：把选项数组拼成一行。
 svn_opts_echo() {
   printf '%s' "${SVN_OPTS[*]}"
 }
-
-# SVN_CONFIG_DIR 的绝对路径由 lib/common.sh 提供（fetch 只 source git.sh 也要能用）。
 
 # SVN 查询超时包装：有 timeout/gtimeout 时限时，并统一 </dev/null 防止无 tty 挂死。
 svn_run() { # ARGS...
@@ -36,18 +46,25 @@ svn_run() { # ARGS...
   fi
 }
 
+# 仓库全局 HEAD revision（svn info --show-item revision）。
 svn_repo_head() { # URL
   svn_opts_init
   svn_run info --show-item revision "${SVN_OPTS[@]}" "$1" 2>/dev/null
 }
 
+# 该路径最近一次变更的 revision（路径上界，用作 end_rev）。
 svn_last_changed() { # URL
   svn_opts_init
   svn_run info --show-item last-changed-revision "${SVN_OPTS[@]}" "$1" 2>/dev/null
 }
 
 # 探测某路径最近 LIMIT 次变更；LIMIT=0 表示取全部历史。
-# 设置 PROBE_START_REV / PROBE_END_REV / PROBE_COUNT / PROBE_AUTHORS / PROBE_DEGRADED / PROBE_REVS
+# 成功时设置：
+#   PROBE_START_REV / PROBE_END_REV  区间两端
+#   PROBE_COUNT                      变更条数
+#   PROBE_AUTHORS                    逗号分隔作者并集
+#   PROBE_REVS                       换行分隔的 revision 列表
+#   PROBE_DEGRADED=1                 limit 模式下实际条数 < LIMIT（可退化为全量）
 svn_probe() { # URL LIMIT
   local url="$1" limit="$2" xml revs authors ok=0
   svn_opts_init
@@ -97,7 +114,8 @@ svn_probe() { # URL LIMIT
   return 0
 }
 
-# 顶层是否看起来像「布局根」（含 trunk/branches/tags）
+# 顶层是否看起来像「布局根」（列出项含 trunk/ 或 branches/ 或 tags/）。
+# 命中 return 0（是布局根）；列目录失败 return 1。
 svn_looks_like_layout_root() { # URL
   local listing
   svn_opts_init
@@ -133,7 +151,8 @@ svn_auth_validate() { # [URL]
   return 0
 }
 
-# 用 SVN_PASSWORD 预热凭证缓存；没有密码时什么都不做（交给交互缓存）
+# 用 SVN_PASSWORD 预热凭证缓存；没有密码时什么都不做（交给交互缓存）。
+# 成功与否不严格检查：后续 svn/git-svn 失败时再暴露认证问题。
 svn_prime_credentials() { # URL
   local url="$1" password user
   password="$(cfg SVN_PASSWORD "")"

@@ -1,6 +1,35 @@
 # shellcheck shell=bash
-# verify：只读校验本地仓库健康度与 revision 区间；不改历史。
-# 计划 vs 实际的不一致分两级：区间错乱 → fail；过期/落后 → warn。
+# ============================================================================
+# verify —— 只读校验本地 git-svn 仓库健康度与 revision 区间一致性。
+#
+# 职责：
+#   检查仓库存在、工作区干净、主分支与 git-svn 远端关系、末提交 git-svn-id、
+#   计划区间 vs 实际导入区间。区间错乱 → fail；过期/落后/首提交偏差 → warn。
+#   不改写提交历史；必要时补写缺失的 fetched_* 字段。
+#
+# 输入产物 / 依赖：
+#   - $PROJECTS_DIR/<项目>/ ……………fetch 产出的本地仓库（必需）
+#   - $STATE_DIR/<项目>.meta ……………读取 start_rev/end_rev/rev_mode/svn_changes，
+#                                     以及 fetched_start_rev/fetched_end_rev（可缺）
+#   - MAIN_BRANCH / VERIFY_FSCK ………配置项
+#
+# 输出产物：
+#   - $STATE_DIR/<项目>.meta ……………更新：
+#       commits, head_sha, last_commit_rev, verify_warn；
+#       若原先缺少 fetched_*，会从仓库补写；
+#       run_one 写入 verify_status / verify_error
+#   - $LOG_DIR/<项目>-verify.log ……单项目日志
+#   - $STATE_DIR/.last_run ……………本步失败项目数
+#   - 不修改 $PROJECTS_DIR 下的 git 对象（只读）
+#
+# 重跑说明：
+#   - 完全幂等，可随时重跑；无需清理任何产物。
+#   - 失败后修完仓库/重跑 fetch 再 verify 即可，不必删 state。
+#   - --dry-run：不访问仓库、不写 state。
+#
+# 依赖步骤：fetch（本地仓库存在）
+# 网络：无（VERIFY_FSCK 也只读本地）
+# ============================================================================
 
 if [ -z "${SVN2GIT_ROOT:-}" ]; then
   SVN2GIT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -8,11 +37,13 @@ fi
 # shellcheck disable=SC1091
 . "$SVN2GIT_ROOT/lib/git.sh"
 
+# 打错误日志并返回 1（便于 step_one 链式写）。
 vlog_fail() { # MESSAGE
   log_error "$1"
   return 1
 }
 
+# 单项目校验入口。
 step_one() {
   local name="$PROJECT" url="$SVN_URL" dir="$PROJECTS_DIR/$PROJECT"
   local branch head_sha svn_sha last_msg last_url last_rev
@@ -56,7 +87,7 @@ step_one() {
     vlog_fail "$name: 末提交的 git-svn-id URL [$last_url] 与清单 [$url] 不一致" || return 1
   fi
 
-  # 区间对比：以 fetch 实际导入的区间为准
+  # 区间对比：以 fetch 实际导入的区间为准；缺失则从仓库补写
   start="$(state_get "$name" start_rev)"
   end="$(state_get "$name" end_rev)"
   fstart="$(state_get "$name" fetched_start_rev)"

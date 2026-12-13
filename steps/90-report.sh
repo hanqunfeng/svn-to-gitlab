@@ -1,6 +1,30 @@
 # shellcheck shell=bash
-# report：把 state 汇总成 CSV + Markdown。只读，不访问网络。
-# 每次运行生成新的时间戳文件，不覆盖旧报告。
+# ============================================================================
+# report —— 把各项目 state 汇总成带时间戳的 CSV + Markdown 报告。
+#
+# 职责：
+#   扫描 $STATE_DIR/*.meta，生成人类可读与机器可读汇总；不访问网络、不改仓库。
+#   每次运行新建文件，不覆盖历史报告。跑完后把 .last_run 清零，避免误伤退出码。
+#
+# 输入产物 / 依赖：
+#   - $STATE_DIR/*.meta ………………全部（或筛选后仍建议全量扫描）项目状态
+#   - $LOG_DIR/<项目>-<步骤>.log …失败详情里引用最近一步日志路径（只读）
+#   - 不依赖清单中的项目是否仍存在；以 state 文件为准
+#
+# 输出产物：
+#   - $REPORT_DIR/report-<时间戳>.csv ……机器可读汇总
+#   - $REPORT_DIR/report-<时间戳>.md ………Markdown（已推送/仅拉取/失败分组）
+#   - $REPORT_DIR/.rows.$$ / .names.$$ …运行中临时文件，结束即删
+#   - $STATE_DIR/.last_run ………………强制写成 0（report 本身不算项目步骤失败）
+#
+# 重跑说明：
+#   - 完全可重复执行；每次新时间戳文件，旧报告保留作审计。
+#   - 不需要清理任何产物；磁盘紧张时可手工删 $REPORT_DIR 下旧文件。
+#   - --dry-run：只走选项目逻辑，不写报告文件。
+#
+# 依赖步骤：无硬依赖（有多少 state 汇总多少）；通常放在流水线末尾
+# 网络：无
+# ============================================================================
 
 if [ -z "${SVN2GIT_ROOT:-}" ]; then
   SVN2GIT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -8,6 +32,7 @@ fi
 
 CSV_HEADER='project,svn_url,start_rev,end_rev,svn_changes,commits,fetch,verify,push,gitlab_url,duration_s,error'
 
+# CSV 字段转义：含逗号/引号时用双引号包裹，内部 " → ""。
 csv_quote() { # VALUE
   case "$1" in
     *[\",]*)
@@ -17,6 +42,7 @@ csv_quote() { # VALUE
   esac
 }
 
+# 非纯数字视为 0（用于秒数累加）。
 num_or_zero() { # VALUE
   case "$1" in
     ""|*[!0-9]*) printf '0' ;;
@@ -24,7 +50,7 @@ num_or_zero() { # VALUE
   esac
 }
 
-# 同一秒内多次运行也能区分
+# 生成不冲突的报告时间戳；同一秒内多次运行追加 -N 后缀。
 next_stamp() {
   local base stamp n=1
   base="$(date +%Y%m%d-%H%M%S)"
@@ -36,6 +62,7 @@ next_stamp() {
   printf '%s' "$stamp"
 }
 
+# 按优先级取第一条非空错误字段（push → verify → fetch → plan → check）。
 report_error_of() { # NAME
   local name="$1" e val
   for e in push_error verify_error fetch_error plan_error check_error; do
@@ -48,7 +75,7 @@ report_error_of() { # NAME
   printf ''
 }
 
-# 一行 CSV（追加到 $REPORT_DIR/.rows.$$）
+# 一行 CSV（追加到 $REPORT_DIR/.rows.$$）。
 report_csv_row() { # NAME
   local name="$1" url start end changes commits fetch verify push gl dur err
   url="$(state_get "$name" svn_url)"
@@ -73,6 +100,7 @@ report_csv_row() { # NAME
   } >> "$REPORT_DIR/.rows.$$"
 }
 
+# 按推送/拉取状态把项目分到 Markdown 三大组之一。
 report_group_of() { # NAME
   if [ "$(state_get "$1" push_status)" = "ok" ]; then
     printf '已推送'
@@ -83,12 +111,12 @@ report_group_of() { # NAME
   fi
 }
 
-# Markdown 表格单元格：转义竖线，避免表格错列
+# Markdown 表格单元格：转义竖线，避免表格错列。
 md_cell() {
   printf '%s' "$1" | sed 's/|/\\|/g'
 }
 
-# 失败项目对应的日志文件（找不到时退回日志目录）
+# 失败项目对应的最近一步日志文件；找不到时退回日志目录。
 report_log_of() { # NAME
   local name="$1" s f
   for s in push verify fetch authors check; do
@@ -101,12 +129,14 @@ report_log_of() { # NAME
   printf '%s' "$LOG_DIR"
 }
 
+# 单项目：写一行 CSV 缓冲，并记入 names 列表。
 step_one() {
   report_csv_row "$PROJECT"
   printf '%s\n' "$PROJECT" >> "$REPORT_DIR/.names.$$"
   return 0
 }
 
+# 步骤入口：扫全部 state → 写 csv/md → 清临时文件与 .last_run。
 step_main() {
   local stamp csv md f name group out
   if [ "${DRY_RUN:-0}" = "1" ]; then

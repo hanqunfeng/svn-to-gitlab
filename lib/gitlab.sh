@@ -1,13 +1,25 @@
 # shellcheck shell=bash
-# GitLab 相关：URL 模板展开、推送错误分类、REST API（Task 9 追加）。
+# ============================================================================
+# gitlab.sh —— GitLab URL 模板、推送错误分类、REST API（查组/建仓/读分支头）。
+#
+# 被 source 使用；依赖 lib/common.sh（cfg / log_* / redact）。
+#
+# 主要全局输出：
+#   API_CODE / API_BODY          gitlab_request 之后
+#   GL_HTTP_URL / GL_SSH_URL / GL_WEB_URL / GL_CREATED
+#                                gitlab_ensure_project 之后
+#
+# 本库不写 $WORK_DIR 迁移产物；远端项目创建是副作用，本地 state 由 steps/50-push.sh 回写。
+# ============================================================================
 
+# 从 GITLAB_BASE_URL 抽出 host[:port]。
 gitlab_host() {
   local base
   base="$(cfg GITLAB_BASE_URL "")"
   printf '%s' "$base" | sed -e 's|^[A-Za-z][A-Za-z0-9+.-]*://||' -e 's|/.*$||'
 }
 
-# 展开 {base} {group} {name} {host}
+# 展开模板占位符 {base} {group} {name} {host}。
 render_template() { # TEMPLATE NAME
   local t="$1" name="$2" base group host
   base="$(cfg GITLAB_BASE_URL "")"
@@ -26,6 +38,7 @@ gitlab_url_https() { # NAME
   render_template "$tpl" "$1"
 }
 
+# SSH 推送 URL；host 含端口时默认改用 ssh:// 形式（scp 语法非法）。
 gitlab_url_ssh() { # NAME
   local tpl host
   tpl="$(cfg GITLAB_SSH_URL_TEMPLATE "")"
@@ -43,6 +56,7 @@ gitlab_url_ssh() { # NAME
   render_template "$tpl" "$1"
 }
 
+# 按 GITLAB_PUSH_PROTOCOL 选出默认推送 URL（模板展开，未必与 API 权威地址一致）。
 push_url_for() { # NAME
   case "$(cfg GITLAB_PUSH_PROTOCOL "ssh")" in
     https) gitlab_url_https "$1" ;;
@@ -50,7 +64,7 @@ push_url_for() { # NAME
   esac
 }
 
-# HTTPS 推送遇到 413 / RPC failed → 建议改走 SSH
+# HTTPS 推送遇到 413 / RPC failed → 建议改走 SSH。
 push_error_is_413() { # TEXT
   case "$1" in
     *413*|*"RPC failed"*) return 0 ;;
@@ -64,12 +78,13 @@ gitlab_api_base() {
   printf '%s/api/v4' "$(cfg GITLAB_BASE_URL "" | sed 's|/$||')"
 }
 
-# 分组/项目路径 → URL 编码（只编码 /，GitLab 接受 %2F）
+# 分组/项目路径 → URL 编码（只编码 /，GitLab 接受 %2F）。
 urlencode_path() { # PATH
   printf '%s' "$1" | sed 's|/|%2F|g'
 }
 
 # 内部：执行 curl，响应体写入 FILE，状态码打印到 stdout。
+# token 走 0600 临时头部文件，不放进 argv。
 _gitlab_curl() { # METHOD PATH BODY OUTFILE
   local method="$1" path="$2" body="$3" out="$4" token url args hdr
   token="$(cfg GITLAB_TOKEN "")"
@@ -127,10 +142,12 @@ gitlab_api() { # METHOD PATH [BODY]
   return "$rc"
 }
 
+# 从 JSON 抽一个简单字符串/数字字段（够用即可，不引入 jq 依赖）。
 json_field() { # FIELD  （从 stdin 取一个简单字符串/数字字段）
   sed -n "s/.*\"$1\": *\"\{0,1\}\([^\",}]*\)\"\{0,1\}.*/\1/p" | head -n 1
 }
 
+# 查分组 id；404/其它错误打日志并 return 1。
 gitlab_group_id() { # GROUP
   local body
   if ! gitlab_request GET "/groups/$(urlencode_path "$1")"; then
@@ -144,7 +161,8 @@ gitlab_group_id() { # GROUP
   printf '%s\n' "$API_BODY" | json_field id
 }
 
-# 建仓（若不存在）。设置 GL_HTTP_URL / GL_SSH_URL / GL_WEB_URL / GL_CREATED
+# 建仓（若不存在）。设置 GL_HTTP_URL / GL_SSH_URL / GL_WEB_URL / GL_CREATED。
+# 已存在：只填充 URL，GL_CREATED=0；新建成功 GL_CREATED=1。
 gitlab_ensure_project() { # NAME
   local name="$1" group encoded ns_id payload
   GL_HTTP_URL=""
@@ -190,6 +208,7 @@ gitlab_ensure_project() { # NAME
   return 0
 }
 
+# 读远端分支当前 commit SHA（用于推送后交叉校验）。
 gitlab_branch_sha() { # NAME BRANCH
   local name="$1" branch="$2" group
   group="$(cfg GITLAB_GROUP "")"
