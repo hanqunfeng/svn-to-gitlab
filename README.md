@@ -1,0 +1,97 @@
+# svn2git —— SVN trunk → GitLab 批量迁移
+
+把清单里的 SVN 项目（**只迁 trunk**）逐个用 `git-svn` 拉成线性历史，再推送到同一个 GitLab 分组下。
+每一步都能单独跑、重复跑；中断后重跑会续拉而不是从头再来。
+
+## 前置条件（只需做一次，脚本不代劳）
+
+| 项 | 要求 | 不满足时 |
+|---|---|---|
+| GitLab 分组 | `GITLAB_GROUP` 指向的（子）分组**已存在**，多级分组逐级建好 | 有 token 时 `check` 提前失败并提示；无 token 时等 `push` 报 404 |
+| token 权限 | 目标分组内 Developer 以上（推荐 Maintainer） | 建仓 403 / 推送权限错 |
+| token scope | `api`；HTTPS 推送再加 `write_repository`（`api` 已覆盖） | 401 / 403 |
+| SSH Key | `GITLAB_PUSH_PROTOCOL=ssh` 时，公钥已加到 GitLab 账号 | `Permission denied (publickey)` |
+| SVN 账号 | 能读清单里**全部** trunk 路径 | `check` 时该项目 plan fail |
+
+**脚本不会创建分组**。建组是运维决策，只做一次：GitLab → 目标父组 → New subgroup。
+
+本机依赖：`git`（含 `git-svn`）、`svn`、`curl`、`awk`/`sed`/`grep`。
+macOS 自带 bash 3.2 可直接运行。
+
+## 快速开始
+
+```bash
+cp .env.example .env      # 填 WORK_DIR / SVN_USERNAME / GITLAB_* 等
+vi projects.list          # 每行：项目名<TAB或空格>trunk 地址
+./svn2git check           # 只探测，不拉取；先确认区间对不对
+./svn2git all --project pcs        # 先拿一个项目试跑全流程
+./svn2git status                   # 看每个项目到哪一步
+./svn2git all                      # 全部跑完
+./svn2git report                   # 生成 CSV / Markdown 汇总
+```
+
+`all` 依次执行 `check → authors（配了 AUTHORS_FILE 时）→ fetch → verify → push → report`。
+任一项目失败不会打断其余项目，最后退出码为 1 并给报告。
+
+## 六个步骤
+
+| 命令 | 做什么 | 重复执行 |
+|---|---|---|
+| `check` | 按 trunk 路径探测 revision 区间，写计划 | 已成功的计划默认复用，`--refresh-plan` 强制重探 |
+| `authors` | 从探测结果生成/追加 `authors.txt` | 只追加缺失作者，不覆盖人工内容 |
+| `fetch` | `git svn clone`，已存在则 `git svn fetch` + ff merge | 幂等；`--force-reclone --yes` 才会删目录重建 |
+| `verify` | 校验仓库健康度与区间一致性 | 只读 |
+| `push` | 建仓（有 token 时）+ 推送 + 413 回退 SSH | 已同步视为成功；`PUSH_FORCE=true` 才强推 |
+| `report` | 汇总 state → CSV + Markdown | 每次新文件，不覆盖旧报告 |
+
+其它命令：`all`、`status`（只读，不联网）、`clean --project X --yes`（删本地仓库）。
+
+## 常用选项
+
+```
+-p, --project NAME    只处理指定项目（可重复）
+-f, --from NAME       从清单中该项目的下一个开始
+    --refresh-plan    强制重新探测区间
+    --force-reclone   删本地仓库重新 clone（需 --yes）
+    --yes             跳过危险操作确认
+    --fail-fast       单项目失败即中止
+-j, --jobs N          并发数（仅 check/fetch/verify）
+    --dry-run         只打印将执行的动作
+-e, --env FILE        指定配置文件
+-v, --verbose         实时输出子进程日志
+```
+
+## 关键概念
+
+- **区间按路径算**：`start_rev` 用 `svn log -l N` 取该 trunk 第 N 次变更的 revision，`end_rev` 用
+  `svn info --show-item last-changed-revision`。同一个 SVN 仓库里别的项目提交不会把区间撑大。
+- **limit 退化**：某个 trunk 的变更数少于 `SVN_REVISION_LIMIT` 时，自动改为全量拉取（不加 `-r`）。
+- **state 是唯一记忆**：`$WORK_DIR/state/<项目名>.meta`，键值对，原子写入。删它等于忘记进度。
+- **单项目日志**：`$WORK_DIR/logs/<项目名>-<步骤>.log`，失败时 `state` 里有 `error` 摘要。
+
+## 常见错误
+
+| 现象 | 原因与处理 |
+|---|---|
+| `Author ... not defined` | 缺作者映射。设 `AUTHORS_FILE=$WORK_DIR/authors.txt`，跑 `authors` 后补全邮箱；或先用 `AUTHOR_CHECK=false` 跳过预校验 |
+| `RPC failed; HTTP 413` | 单次推送过大。默认会自动改走 SSH（`PUSH_413_FALLBACK_SSH=true`）；确认公钥已配 |
+| `无 tty 且未提供 SVN_PASSWORD` | 在 nohup/cron 里跑且没给密码。填 `SVN_PASSWORD`（会预热凭证缓存），或先手工 `svn co` 一次 |
+| 分组 404 / `分组不存在` | 分组没建，或 token 无权访问。先在 GitLab 建好分组 |
+| `同名不同源` | 本地目录已存在但 `svn-remote.svn.url` 与清单不一致。确认后用 `--force-reclone --yes` |
+| `非快进` | 远端已有不同历史。确认目标仓库可覆盖后设 `PUSH_FORCE=true` |
+
+## 已知不迁移的内容
+
+- `branches` / `tags`（只迁 trunk）
+- `svn:externals`（报告顶部会提醒人工检查）
+- 二进制 LFS、`.gitignore` 生成
+
+## 测试
+
+```bash
+bash tests/run-tests.sh    # 单测，不需要网络
+bash tests/e2e.sh          # 端到端，本地 svnadmin + 本地裸库
+bash tests/gitlab-smoke.sh # 人工跑：验证真实 GitLab 建仓/推送（需要 .env 里的 token）
+```
+
+测试只用本地 `file://` SVN 仓库和本地裸库，不会碰真实环境。

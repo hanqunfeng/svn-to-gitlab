@@ -151,6 +151,85 @@ cmd_status() {
   return 0
 }
 
+last_failed_count() {
+  local n
+  n="$(tr -dc '0-9' < "$STATE_DIR/.last_run" 2>/dev/null || true)"
+  printf '%s' "${n:-0}"
+}
+
+cmd_all() {
+  local steps="check fetch verify push report" s rc failed total=0
+  case "$(cfg AUTHORS_FILE "")" in
+    "") ;;
+    *) steps="check authors fetch verify push report" ;;
+  esac
+  # 前置校验：清单必须可解析
+  validate_projects "$(projects_file)" || exit 1
+
+  for s in $steps; do
+    log_info "==> $s"
+    load_step "$s" || { log_error "步骤未实现: $s"; exit 2; }
+    step_main
+    rc=$?
+    failed="$(last_failed_count)"
+    if [ "${failed:-0}" -gt 0 ]; then
+      total=$((total + failed))
+      log_warn "$s: $failed 个项目失败"
+      if [ "${FAIL_FAST:-0}" = "1" ]; then
+        log_error "--fail-fast：中止后续步骤"
+        exit 1
+      fi
+    fi
+    if [ "$rc" -ne 0 ] && [ "${FAIL_FAST:-0}" = "1" ]; then
+      exit 1
+    fi
+  done
+
+  if [ "$total" -gt 0 ]; then
+    log_error "本次共 $total 个项目步骤失败，详见 $REPORT_DIR 报告与 $LOG_DIR 日志"
+    exit 1
+  fi
+  log_info "全部完成"
+  return 0
+}
+
+cmd_clean() {
+  local name dir
+  if [ -z "${PROJECTS_FILTER# }" ]; then
+    log_error "clean 需要 --project <项目名>"
+    usage >&2
+    exit 2
+  fi
+  if [ "${ASSUME_YES:-0}" != "1" ]; then
+    log_error "clean 会删除本地仓库，必须同时加 --yes"
+    exit 2
+  fi
+
+  for name in $PROJECTS_FILTER; do
+    if ! lookup_url "$name" >/dev/null 2>&1; then
+      log_error "$name: 清单中不存在该项目"
+      exit 2
+    fi
+    dir="$PROJECTS_DIR/$name"
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+      printf 'WOULD DELETE %s\n' "$dir" >&2
+      continue
+    fi
+    if [ -e "$dir" ]; then
+      rm -rf "$dir" || { log_error "$name: 删除 $dir 失败"; exit 1; }
+      log_info "$name: 已删除 $dir"
+    else
+      log_warn "$name: $dir 不存在，仅清理状态"
+    fi
+    state_set "$name" plan_status "clean"
+    state_set "$name" fetch_status ""
+    state_set "$name" verify_status ""
+    state_set "$name" push_status ""
+    state_set "$name" updated_at "$(now_iso)"
+  done
+  return 0
+}
+
 case "$CMD" in
   check|authors|fetch|verify|push|report)
     load_step "$CMD" || { log_error "步骤未实现: $CMD"; exit 2; }
@@ -165,9 +244,10 @@ case "$CMD" in
   all|status|clean)
     case "$CMD" in
       status) cmd_status; exit 0 ;;
+      all)    cmd_all ;;
+      clean)  cmd_clean ;;
     esac
-    log_error "命令尚未接入: $CMD"
-    exit 2
+    exit 0
     ;;
   *)
     log_error "未知命令: $CMD"
