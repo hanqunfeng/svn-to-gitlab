@@ -53,6 +53,12 @@ assert_eq "$(sget projA commits)" "$(git --git-dir="$REMOTES/projA.git" rev-list
 
 assert_eq "ok" "$(sget projB push_status)" "projB 应推送成功"
 
+# 1.5) 并发 worker 必须继承 -e 指定的配置文件
+run check --refresh-plan -j 2 >/dev/null 2>&1
+assert_eq "0" "$?" "并发 check 应成功"
+assert_eq "ok" "$(sget projA plan_status)" "并发后 projA 计划应为 ok"
+assert_eq "ok" "$(sget projB plan_status)" "并发后 projB 计划应为 ok"
+
 # 2) SVN 前进后续拉
 printf 'more\n' >> "$SVN_WC/projA/trunk/f.txt"
 svn ci -q -m "A e2e new" "$SVN_WC" --username tester
