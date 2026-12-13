@@ -1,4 +1,4 @@
-# svn2git —— SVN → GitLab 批量迁移
+# svn2gitlab —— SVN → GitLab 批量迁移
 
 把清单里的 SVN 项目用 `git-svn` 拉成 Git 历史，再推送到同一个 GitLab 分组下。
 默认**只迁 trunk**；加 `--layout` 可按布局根同时迁移 trunk + branches + tags。
