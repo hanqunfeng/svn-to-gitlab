@@ -34,6 +34,28 @@ vi projects.list          # 每行：项目名<TAB或空格>trunk 地址
 `all` 依次执行 `check → authors（配了 AUTHORS_FILE 时）→ fetch → verify → push → report`。
 任一项目失败不会打断其余项目，最后退出码为 1 并给报告。
 
+## 后台长时间跑（nohup）
+
+项目多、全量 `all` 可能跑很久，适合挂后台。**必须**先在 `.env` 里填好 `SVN_USERNAME` 与 `SVN_PASSWORD`：nohup 没有 tty，脚本无法交互输密码，否则 check 会报 `无 tty 且未提供 SVN_PASSWORD`。
+
+```bash
+cd /path/to/svnToGit
+
+# -v：进度同时进汇总日志与各项目 work/logs/
+nohup ./svn2git all -v > work/nohup-all.log 2>&1 &
+echo $! > work/svn2git-all.pid
+```
+
+查看进度与结果：
+
+```bash
+tail -f work/nohup-all.log   # 总进度
+./svn2git status            # 各项目到哪一步
+# 结束后看 work/reports/ 下最新 CSV / Markdown
+```
+
+中断后在同一目录再执行同一条 `nohup ... all` 即可续跑（check 默认复用计划，fetch 对已有仓库续拉）。
+
 ## 六个步骤
 
 | 命令 | 做什么 | 重复执行 |
@@ -70,13 +92,39 @@ vi projects.list          # 每行：项目名<TAB或空格>trunk 地址
 - **state 是唯一记忆**：`$WORK_DIR/state/<项目名>.meta`，键值对，原子写入。删它等于忘记进度。
 - **单项目日志**：`$WORK_DIR/logs/<项目名>-<步骤>.log`，失败时 `state` 里有 `error` 摘要。
 
+## 作者映射（AUTHORS_FILE）
+
+`.env` 里的 `AUTHORS_FILE` **全清单共用一份**，不是按项目各建一个。`authors` 步骤会把各项目探测到的 SVN 作者做并集，把缺失的追加进该文件；之后每个项目的 `fetch`（`git svn --authors-file`）都读同一份。
+
+格式（git-svn 标准，一行一人）：
+
+```text
+svn登录名 = 显示名 <邮箱>
+zhangsan = Zhang San <zhangsan@company.com>
+lisi = Li Si <lisi@company.com>
+```
+
+推荐用法：
+
+```bash
+# .env
+AUTHORS_FILE="$WORK_DIR/authors.txt"   # 或任意路径；相对路径按脚本目录解析
+AUTHOR_CHECK="true"                    # check 时校验区间内作者是否都已映射
+
+./svn2git check
+./svn2git authors                      # 只追加缺失行，占位邮箱为 name@example.com
+# 人工改真实姓名/邮箱后再 fetch；多出来的行不影响只用到其中部分人的项目
+```
+
+`AUTHORS_FILE` 留空则跳过作者步骤与预校验，git-svn 用默认作者信息。
+
 ## 常见错误
 
 | 现象 | 原因与处理 |
 |---|---|
 | `Author ... not defined` | 缺作者映射。设 `AUTHORS_FILE=$WORK_DIR/authors.txt`，跑 `authors` 后补全邮箱；或先用 `AUTHOR_CHECK=false` 跳过预校验 |
 | `RPC failed; HTTP 413` | 单次推送过大。默认会自动改走 SSH（`PUSH_413_FALLBACK_SSH=true`）；确认公钥已配 |
-| `无 tty 且未提供 SVN_PASSWORD` | 在 nohup/cron 里跑且没给密码。填 `SVN_PASSWORD`（会预热凭证缓存），或先手工 `svn co` 一次 |
+| `无 tty 且未提供 SVN_PASSWORD` | 在 nohup/cron 里跑且没给密码。`.env` 同时填 `SVN_USERNAME` + `SVN_PASSWORD`（会预热凭证缓存）；或改在有 tty 的前台跑 |
 | 分组 404 / `分组不存在` | 分组没建，或 token 无权访问。先在 GitLab 建好分组 |
 | `同名不同源` | 本地目录已存在但 `svn-remote.svn.url` 与清单不一致。确认后用 `--force-reclone --yes` |
 | `非快进` | 远端已有不同历史。确认目标仓库可覆盖后设 `PUSH_FORCE=true` |
