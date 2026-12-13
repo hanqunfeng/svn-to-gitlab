@@ -139,6 +139,12 @@ case "$CMD" in
   check|authors|fetch|verify|push|report)
     load_step "$CMD" || { log_error "步骤未实现: $CMD"; exit 2; }
     step_main
+    STEP_RC=$?
+    LAST_FAILED="$(tr -dc '0-9' < "$STATE_DIR/.last_run" 2>/dev/null || true)"
+    if [ -n "$LAST_FAILED" ] && [ "$LAST_FAILED" != "0" ]; then
+      exit 1
+    fi
+    exit "$STEP_RC"
     ;;
   all|status|clean)
     log_error "命令尚未接入: $CMD"

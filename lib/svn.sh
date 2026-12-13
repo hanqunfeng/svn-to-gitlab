@@ -31,18 +31,24 @@ svn_last_changed() { # URL
   svn info --show-item last-changed-revision "${SVN_OPTS[@]}" "$1" 2>/dev/null
 }
 
-# 探测某路径最近 LIMIT 次变更。
-# 设置 PROBE_START_REV / PROBE_END_REV / PROBE_COUNT / PROBE_AUTHORS / PROBE_DEGRADED
+# 探测某路径最近 LIMIT 次变更；LIMIT=0 表示取全部历史。
+# 设置 PROBE_START_REV / PROBE_END_REV / PROBE_COUNT / PROBE_AUTHORS / PROBE_DEGRADED / PROBE_REVS
 svn_probe() { # URL LIMIT
-  local url="$1" limit="$2" xml revs authors
+  local url="$1" limit="$2" xml revs authors ok=0
   svn_opts_init
   PROBE_START_REV=""
   PROBE_END_REV=""
   PROBE_COUNT=0
   PROBE_AUTHORS=""
+  PROBE_REVS=""
   PROBE_DEGRADED=0
 
-  if ! xml="$(svn log -l "$limit" -q --xml "${SVN_OPTS[@]}" "$url" 2>&1)"; then
+  if [ "$limit" -gt 0 ]; then
+    xml="$(svn log -l "$limit" -q --xml "${SVN_OPTS[@]}" "$url" 2>&1)" || ok=1
+  else
+    xml="$(svn log -q --xml "${SVN_OPTS[@]}" "$url" 2>&1)" || ok=1
+  fi
+  if [ "$ok" -ne 0 ]; then
     log_error "svn log 失败: $url"
     printf '%s\n' "$xml" | redact >&2
     return 1
@@ -60,6 +66,7 @@ svn_probe() { # URL LIMIT
     return 1
   fi
 
+  PROBE_REVS="$revs"
   PROBE_START_REV="$(printf '%s\n' "$revs" | head -n 1)"
   PROBE_END_REV="$(printf '%s\n' "$revs" | tail -n 1)"
 
@@ -69,7 +76,7 @@ svn_probe() { # URL LIMIT
     | paste -sd, -)"
   PROBE_AUTHORS="$authors"
 
-  if [ "$PROBE_COUNT" -lt "$limit" ]; then
+  if [ "$limit" -gt 0 ] && [ "$PROBE_COUNT" -lt "$limit" ]; then
     PROBE_DEGRADED=1
   fi
   return 0
@@ -83,20 +90,29 @@ svn_looks_like_layout_root() { # URL
   printf '%s\n' "$listing" | grep -qxE 'trunk/|branches/|tags/'
 }
 
-# 认证组合校验：返回非 0 表示配置非法
-svn_auth_validate() {
-  local no_cache password
+# 认证组合校验：返回非 0 表示配置非法；AUTH_ERROR 携带可写入 state 的消息。
+# 可选 URL：file:// 本地仓库不需要认证，跳过 tty 要求。
+svn_auth_validate() { # [URL]
+  local url="${1:-}" no_cache password
+  AUTH_ERROR=""
   no_cache="$(cfg SVN_NO_AUTH_CACHE "false")"
   password="$(cfg SVN_PASSWORD "")"
 
   if [ "$no_cache" = "true" ] && [ -n "$password" ]; then
-    log_error "SVN_NO_AUTH_CACHE=true 与 SVN_PASSWORD 互斥：git-svn 无 --password 参数，请改用缓存模式"
+    AUTH_ERROR="SVN_NO_AUTH_CACHE=true 与 SVN_PASSWORD 互斥：git-svn 无 --password 参数，请改用缓存模式"
+    log_error "$AUTH_ERROR"
     return 1
   fi
 
   if [ -z "$password" ] && [ ! -t 0 ]; then
-    log_error "无 tty 且未提供 SVN_PASSWORD，凭证预热无法交互"
-    return 1
+    case "$url" in
+      file://*) ;; # 本地仓库不需要认证
+      *)
+        AUTH_ERROR="无 tty 且未提供 SVN_PASSWORD，凭证预热无法交互"
+        log_error "$AUTH_ERROR"
+        return 1
+        ;;
+    esac
   fi
 
   return 0

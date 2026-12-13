@@ -17,13 +17,30 @@ die() {
 
 # ---------- 配置 ----------
 
-load_env() { # FILE
-  local file="$1"
+load_env() { # FILE —— 默认值 < .env < 外部环境变量
+  local file="$1" keys k had saved line
   [ -f "$file" ] || { log_error "配置文件不存在: $file"; return 1; }
+
+  # 记录调用前已由外部环境设置的键，source 之后再恢复，保证环境变量优先
+  keys="$(sed -n 's/^[[:space:]]*\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' "$file" | sort -u)"
+  saved="$(mktemp "${TMPDIR:-/tmp}/svn2git-env.XXXXXX")"
+  for k in $keys; do
+    eval "had=\${$k+yes}"
+    if [ "$had" = "yes" ]; then
+      printf '%s=%s\n' "$k" "${!k}" >> "$saved"
+    fi
+  done
+
   set -a
   # shellcheck disable=SC1090
   . "$file"
   set +a
+
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    export "${line%%=*}=${line#*=}"
+  done < "$saved"
+  rm -f "$saved"
 }
 
 cfg() { # KEY DEFAULT → 输出生效值（环境变量优先于默认值）
@@ -141,6 +158,13 @@ lookup_url() { # NAME
   file="$(projects_file)"
   [ -f "$file" ] || { log_error "清单文件不存在: $file"; return 1; }
   parse_projects "$file" | awk -F'\t' -v n="$name" '$1 == n { print $2; found = 1 } END { exit(found ? 0 : 1) }'
+}
+
+# 从 authors 文件里取出 "name = ..." 左侧的 name
+author_names_in_file() { # FILE
+  local file="$1"
+  [ -f "$file" ] || return 0
+  sed -n 's/^[[:space:]]*\([^[:space:]=]*\)[[:space:]]*=.*/\1/p' "$file"
 }
 
 # ---------- 时间与日志文件 ----------
@@ -318,6 +342,7 @@ run_one() { # CMD NAME
   else
     state_set "$name" "${cmd}_status" "fail"
     state_set "$name" "${cmd}_error" "$(tail -n 5 "$log" | redact)"
+    log_error "$name: $cmd 失败 — $(grep -v '^$' "$log" | tail -n 1 | redact)（日志: $log）"
   fi
   state_set "$name" "updated_at" "$(now_iso)"
 

@@ -19,9 +19,10 @@ load_env "$TMP/env"
 assert_eq "20" "$(cfg SVN_REVISION_LIMIT 10000)" ".env 应覆盖默认值"
 assert_eq "$TMP/work-dir" "$(cfg WORK_DIR ./work)" ".env 中的 WORK_DIR 应生效"
 
-# 3) 环境变量优先于 .env
+# 3) 环境变量优先于 .env：真实流程是先 export 再 load_env
 SVN_REVISION_LIMIT=5
 export SVN_REVISION_LIMIT
+load_env "$TMP/env"
 assert_eq "5" "$(cfg SVN_REVISION_LIMIT 10000)" "环境变量应优先于 .env"
 
 # 4) paths_init 派生绝对路径
