@@ -84,12 +84,13 @@ git_ensure_remote() { # DIR URL
   git -C "$1" remote add origin "$2"
 }
 
-git_push_branch() { # DIR BRANCH
+git_push_branch() { # DIR BRANCH [EXTRA...]
   local dir="$1" branch="$2"
+  shift 2
   if [ "${#GIT_PUSH_OPTS[@]}" -gt 0 ]; then
-    git -C "$dir" "${GIT_PUSH_OPTS[@]}" push -u origin "$branch" </dev/null
+    git -C "$dir" "${GIT_PUSH_OPTS[@]}" push -u origin "$branch" "$@" </dev/null
   else
-    git -C "$dir" push -u origin "$branch" </dev/null
+    git -C "$dir" push -u origin "$branch" "$@" </dev/null
   fi
 }
 
