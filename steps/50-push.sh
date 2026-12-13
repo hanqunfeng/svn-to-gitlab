@@ -34,7 +34,7 @@ push_once() { # DIR BRANCH URL TRANSPORT FORCE
 
 step_one() {
   local name="$PROJECT" dir="$PROJECTS_DIR/$PROJECT" branch transport url
-  local force t0 t1 remote_sha vs
+  local force t0 t1 remote_sha gl_sha vs
   PUSH_OUT=""
   PUSH_RC=0
 
@@ -51,7 +51,24 @@ step_one() {
   branch="$(cfg MAIN_BRANCH "master")"
   transport="$(cfg GITLAB_PUSH_PROTOCOL "ssh")"
   [ "$transport" = "https" ] || transport="ssh"
-  url="$(push_url_for "$name")"
+
+  # 有 token 且允许建仓时，优先用 API 返回的权威 URL
+  if [ "$(cfg GITLAB_CREATE_PROJECT "true")" = "true" ] && [ -n "$(cfg GITLAB_TOKEN "")" ]; then
+    if ! gitlab_ensure_project "$name"; then
+      log_error "$name: 创建/查询 GitLab 项目失败"
+      return 1
+    fi
+    [ "$GL_CREATED" = "1" ] && log_info "$name: 已创建 GitLab 项目 $GL_WEB_URL"
+    if [ "$transport" = "https" ]; then
+      url="$GL_HTTP_URL"
+    else
+      url="$GL_SSH_URL"
+    fi
+  else
+    url="$(push_url_for "$name")"
+  fi
+  [ -n "$url" ] || { log_error "$name: 推送地址为空（检查 URL 模板与 API 响应）"; return 1; }
+
   [ "$(cfg PUSH_FORCE "false")" = "true" ] && force="1" || force="0"
   t0="$(date +%s)"
 
@@ -82,6 +99,15 @@ step_one() {
   if [ -z "$remote_sha" ] || [ "$remote_sha" != "$(git_head_sha "$dir")" ]; then
     log_error "$name: 推送后远端 SHA 与本地不一致（远端 ${remote_sha:-空}）"
     return 1
+  fi
+
+  # 有 API 时交叉校验 GitLab 记录的分支头
+  if [ -n "$(cfg GITLAB_TOKEN "")" ]; then
+    gl_sha="$(gitlab_branch_sha "$name" "$branch" 2>/dev/null || true)"
+    if [ -n "$gl_sha" ] && [ "$gl_sha" != "$remote_sha" ]; then
+      log_error "$name: GitLab API 记录的分支头 $gl_sha 与推送结果 $remote_sha 不一致"
+      return 1
+    fi
   fi
 
   t1="$(date +%s)"

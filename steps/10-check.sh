@@ -7,8 +7,11 @@ if [ -z "${SVN2GIT_ROOT:-}" ]; then
 fi
 # shellcheck disable=SC1091
 . "$SVN2GIT_ROOT/lib/svn.sh"
+# shellcheck disable=SC1091
+. "$SVN2GIT_ROOT/lib/gitlab.sh"
 
 AUTH_CHECKED=0
+GROUP_CHECKED=0
 AUTHOR_MISSING_ERROR=""
 
 # 缺作者校验：CSV 中的每个作者都必须在 AUTHORS_FILE 里
@@ -82,6 +85,17 @@ step_one() {
     fi
     svn_prime_credentials "$url"
     AUTH_CHECKED=1
+  fi
+
+  # 2.5) GitLab 分组前置校验（有 token 且要建仓时，整批一次）
+  if [ "$GROUP_CHECKED" != "1" ] \
+     && [ "$(cfg GITLAB_CREATE_PROJECT "true")" = "true" ] \
+     && [ -n "$(cfg GITLAB_TOKEN "")" ]; then
+    GROUP_CHECKED=1
+    if ! gitlab_group_id "$(cfg GITLAB_GROUP "")" >/dev/null; then
+      mark_plan_fail "$name" "GitLab 分组不存在或不可访问: $(cfg GITLAB_GROUP "")（请先手工创建分组）"
+      return 1
+    fi
   fi
 
   # 3) 布局根防护

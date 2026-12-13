@@ -46,3 +46,138 @@ push_error_is_413() { # TEXT
   esac
   return 1
 }
+
+# ---------- REST API ----------
+
+gitlab_api_base() {
+  printf '%s/api/v4' "$(cfg GITLAB_BASE_URL "" | sed 's|/$||')"
+}
+
+# 分组/项目路径 → URL 编码（只编码 /，GitLab 接受 %2F）
+urlencode_path() { # PATH
+  printf '%s' "$1" | sed 's|/|%2F|g'
+}
+
+# 内部：执行 curl，响应体写入 FILE，状态码打印到 stdout。
+_gitlab_curl() { # METHOD PATH BODY OUTFILE
+  local method="$1" path="$2" body="$3" out="$4" token url args
+  token="$(cfg GITLAB_TOKEN "")"
+  if [ -z "$token" ]; then
+    log_error "缺少 GITLAB_TOKEN"
+    return 1
+  fi
+  url="$(gitlab_api_base)$path"
+  args=(-sS -X "$method" -H "PRIVATE-TOKEN: $token" -H "Content-Type: application/json")
+  if [ -n "$body" ]; then
+    args=("${args[@]}" --data "$body")
+  fi
+  args=("${args[@]}" -w '\n%{http_code}' "$url")
+
+  if ! curl "${args[@]}" > "$out.raw" 2>"$out.err"; then
+    log_error "curl 失败: $method $url"
+    redact < "$out.err" >&2
+    return 1
+  fi
+  tail -n 1 "$out.raw" | tr -dc '0-9'
+  sed '$d' "$out.raw" > "$out"
+}
+
+# 调 API：设置 API_CODE / API_BODY，返回 0 表示 2xx。
+gitlab_request() { # METHOD PATH [BODY]
+  local method="$1" path="$2" body="${3:-}" tmp code rc=1
+  API_CODE=0
+  API_BODY=""
+  tmp="$(mktemp "${TMPDIR:-/tmp}/svn2git-api.XXXXXX")"
+  code="$(_gitlab_curl "$method" "$path" "$body" "$tmp")"
+  if [ -z "$code" ]; then
+    rm -f "$tmp" "$tmp.raw" "$tmp.err"
+    log_error "GitLab API 请求失败: $method $path"
+    return 1
+  fi
+  API_CODE="$code"
+  API_BODY="$(cat "$tmp")"
+  rm -f "$tmp" "$tmp.raw" "$tmp.err"
+  if [ "$API_CODE" -ge 200 ] && [ "$API_CODE" -lt 300 ]; then
+    rc=0
+  fi
+  return "$rc"
+}
+
+# 公开便捷入口：stdout 为响应体（注意：API_CODE 在 $() 子壳里不会传回）。
+gitlab_api() { # METHOD PATH [BODY]
+  local rc
+  gitlab_request "$@" && rc=0 || rc=1
+  printf '%s\n' "$API_BODY"
+  return "$rc"
+}
+
+json_field() { # FIELD  （从 stdin 取一个简单字符串/数字字段）
+  sed -n "s/.*\"$1\": *\"\{0,1\}\([^\",}]*\)\"\{0,1\}.*/\1/p" | head -n 1
+}
+
+gitlab_group_id() { # GROUP
+  local body
+  if ! gitlab_request GET "/groups/$(urlencode_path "$1")"; then
+    if [ "$API_CODE" = "404" ]; then
+      log_error "分组不存在: $1"
+    else
+      log_error "查询分组失败（HTTP $API_CODE）: $1"
+    fi
+    return 1
+  fi
+  printf '%s\n' "$API_BODY" | json_field id
+}
+
+# 建仓（若不存在）。设置 GL_HTTP_URL / GL_SSH_URL / GL_WEB_URL / GL_CREATED
+gitlab_ensure_project() { # NAME
+  local name="$1" group encoded ns_id payload
+  GL_HTTP_URL=""
+  GL_SSH_URL=""
+  GL_WEB_URL=""
+  GL_CREATED=0
+
+  group="$(cfg GITLAB_GROUP "")"
+  [ -n "$group" ] || { log_error "缺少 GITLAB_GROUP"; return 1; }
+  [ -n "$(cfg GITLAB_TOKEN "")" ] || { log_error "缺少 GITLAB_TOKEN"; return 1; }
+
+  encoded="$(urlencode_path "$group/$name")"
+
+  if gitlab_request GET "/projects/$encoded"; then
+    GL_HTTP_URL="$(printf '%s\n' "$API_BODY" | json_field http_url_to_repo)"
+    GL_SSH_URL="$(printf '%s\n' "$API_BODY" | json_field ssh_url_to_repo)"
+    GL_WEB_URL="$(printf '%s\n' "$API_BODY" | json_field web_url)"
+    return 0
+  fi
+  if [ "$API_CODE" != "404" ]; then
+    log_error "查询项目失败（HTTP $API_CODE）: $group/$name"
+    return 1
+  fi
+
+  if [ "$(cfg GITLAB_CREATE_PROJECT "true")" != "true" ]; then
+    log_error "项目不存在且 GITLAB_CREATE_PROJECT 未开启: $group/$name"
+    return 1
+  fi
+
+  ns_id="$(gitlab_group_id "$group")" || return 1
+  payload="$(printf '{"name":"%s","path":"%s","namespace_id":%s,"visibility":"%s","initialize_with_readme":false}' \
+    "$name" "$name" "$ns_id" "$(cfg GITLAB_VISIBILITY "private")")"
+
+  if ! gitlab_request POST "/projects" "$payload"; then
+    log_error "创建项目失败（HTTP $API_CODE）: $group/$name"
+    printf '%s\n' "$API_BODY" | redact >&2
+    return 1
+  fi
+  GL_HTTP_URL="$(printf '%s\n' "$API_BODY" | json_field http_url_to_repo)"
+  GL_SSH_URL="$(printf '%s\n' "$API_BODY" | json_field ssh_url_to_repo)"
+  GL_WEB_URL="$(printf '%s\n' "$API_BODY" | json_field web_url)"
+  GL_CREATED=1
+  return 0
+}
+
+gitlab_branch_sha() { # NAME BRANCH
+  local name="$1" branch="$2" group
+  group="$(cfg GITLAB_GROUP "")"
+  gitlab_request GET "/projects/$(urlencode_path "$group/$name")/repository/branches/$branch" || return 1
+  printf '%s\n' "$API_BODY" | sed -n 's/.*"commit": *{ *"id": *"\([0-9a-f]*\)".*/\1/p' | head -n 1 \
+    | grep . || return 1
+}
