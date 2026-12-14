@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# 在本地目录下查找 SVN 工作副本，只输出项目名与 URL（不做域名/地址替换）。
-# 基于 find-svn-projects 的查找逻辑，去掉 --relocate。
+# 在本地目录下查找 SVN 工作副本，只输出项目名与 URL
 #
 # 用法:
 #   ./utils/find-svn-projects.sh <目标目录> [搜索深度]
