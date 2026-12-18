@@ -167,6 +167,7 @@ AUTHOR_CHECK="true"                    # check 时校验区间内作者是否都
 |---|---|
 | `Author ... not defined` | 缺作者映射。设 `AUTHORS_FILE=$WORK_DIR/authors.txt`，跑 `authors` 后补全邮箱；或先用 `AUTHOR_CHECK=false` 跳过预校验 |
 | `RPC failed; HTTP 413` | 单次推送过大。默认会自动改走 SSH（`PUSH_413_FALLBACK_SSH=true`）；确认公钥已配 |
+| `REMOTE HOST IDENTIFICATION HAS CHANGED` | 执行机 `known_hosts` 里的 GitLab 主机密钥过期（与已加到 GitLab 的用户公钥无关）。同一主机多行是因为每种算法一行，或重装后旧密钥还在、新密钥又被追加。在跑脚本的同一用户下：`ssh-keygen -R <主机>` 删掉该主机全部旧行；`ssh-keyscan -t ed25519 <主机> 2>/dev/null \| ssh-keygen -lf -` 核对指纹；确认后 `ssh-keyscan -t ed25519 <主机> >> ~/.ssh/known_hosts` |
 | `无 tty 且未提供 SVN_PASSWORD` | 在 nohup/cron 里跑且没给密码。`.env` 同时填 `SVN_USERNAME` + `SVN_PASSWORD`（会预热凭证缓存）；或改在有 tty 的前台跑 |
 | 分组 404 / `分组不存在` | 分组没建，或 token 无权访问。先在 GitLab 建好分组 |
 | `同名不同源` | 本地目录已存在但 `svn-remote.svn.url` 与清单不一致。确认后用 `--force-reclone --yes` |
